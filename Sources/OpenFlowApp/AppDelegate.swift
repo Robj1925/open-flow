@@ -111,8 +111,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshPreview() {
         guard let previewPanel else { return }
         let dictationState = state.controller.state
+        let isInjecting: Bool
+        if case .injecting = dictationState { isInjecting = true } else { isInjecting = false }
         let wanted = state.settings.livePreviewEnabled
-            && (dictationState.isRecording || dictationState.isTranscribing)
+            && (dictationState.isRecording || dictationState.isTranscribing || isInjecting)
         if wanted {
             // Let SwiftUI lay out the new words before measuring.
             DispatchQueue.main.async { previewPanel.showAbovePill() }

@@ -311,7 +311,18 @@ public final class DictationController: ObservableObject {
             }
             if let streaming = streamingEngineForPreview {
                 TimingLog.shared.note("preview: streaming (Parakeet Unified \(streaming.tier.rawValue) ms)")
-                live.startStreaming(engine: streaming, samples: { audio.samplesSoFar() })
+                live.startStreaming(
+                    engine: streaming,
+                    // Parakeet re-decodes each finished phrase so the preview
+                    // matches the inserted text. Whisper is too slow for it.
+                    corrector: { [weak self] in
+                        guard let self, self.modelState == .ready, let engine = self.engine,
+                              engine.id == "parakeet" else { return nil }
+                        return engine
+                    },
+                    hints: hints,
+                    samples: { audio.samplesSoFar() }
+                )
             } else {
                 live.start(
                     hints: hints,
@@ -412,6 +423,10 @@ public final class DictationController: ObservableObject {
             return
         }
 
+        // The preview ends on the exact text that is inserted.
+        if !liveTranscript.isEmpty {
+            liveTranscript = LiveTranscript(committed: text.split(whereSeparator: \.isWhitespace).map(String.init))
+        }
         transition(to: .injecting, status: nil)
         do {
             try await injector.inject(

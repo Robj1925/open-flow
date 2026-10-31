@@ -289,18 +289,31 @@ case "live-stream":
     }
     print(String(format: "✅ Streaming model ready in %.1fs", Date().timeIntervalSince(streamLoadStart)))
 
+    // The main model re-decodes each phrase at its pause, as in the app.
+    let batch = try await prepare(ModelCatalog.parakeetV3)
+    let hints = TranscriptionHints(language: "en")
+
     let startedAt = Date()
     let rate = AudioCaptureEngine.targetSampleRate
     let live = await LiveTranscriber()
     var lastText = ""
+    var preview = LiveTranscript()
     await MainActor.run {
+        live.onUpdate = { transcript in
+            if transcript.committed.count < preview.committed.count
+                || zip(transcript.committed, preview.committed).contains(where: { $0 != $1 }) {
+                let elapsed = Date().timeIntervalSince(startedAt)
+                print(String(format: "  +%5.2fs  ✎ %@", elapsed, transcript.text))
+            }
+            preview = transcript
+        }
         live.onPass = { text in
             let elapsed = Date().timeIntervalSince(startedAt)
             let added = text.hasPrefix(lastText) ? String(text.dropFirst(lastText.count)) : "⟲ " + text
             lastText = text
             print(String(format: "  +%5.2fs  %@", elapsed, added.trimmingCharacters(in: .whitespaces)))
         }
-        live.startStreaming(engine: streaming, samples: {
+        live.startStreaming(engine: streaming, corrector: { batch }, hints: hints, samples: {
             let elapsed = Date().timeIntervalSince(startedAt)
             let available = min(capture.samples.count, Int(elapsed * rate))
             return Array(capture.samples.prefix(available))
@@ -310,8 +323,8 @@ case "live-stream":
     await MainActor.run { live.stop() }
     let streamed = try await streaming.finish()
     print("Streamed: \(streamed)")
-    let batch = try await prepare(ModelCatalog.parakeetV3)
-    let reference = try await batch.transcribe(capture.samples, hints: TranscriptionHints(language: "en"))
+    print("Preview:  \(preview.text)")
+    let reference = try await batch.transcribe(capture.samples, hints: hints)
     print("TDT v3:   \(reference.text)")
     try await Task.sleep(nanoseconds: 300_000_000)
     if let log = try? String(contentsOf: TimingLog.url, encoding: .utf8),
