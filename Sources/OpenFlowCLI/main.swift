@@ -298,6 +298,10 @@ case "live-stream":
     let live = await LiveTranscriber()
     var lastText = ""
     var preview = LiveTranscript()
+    let previewDump = ProcessInfo.processInfo.environment["OPENFLOW_PREVIEW_DUMP"].flatMap { path -> FileHandle? in
+        FileManager.default.createFile(atPath: path, contents: nil)
+        return FileHandle(forWritingAtPath: path)
+    }
     await MainActor.run {
         live.onUpdate = { transcript in
             if transcript.committed.count < preview.committed.count
@@ -306,6 +310,17 @@ case "live-stream":
                 print(String(format: "  +%5.2fs  ✎ %@", elapsed, transcript.text))
             }
             preview = transcript
+            if let dump = previewDump {
+                let elapsed = Date().timeIntervalSince(startedAt)
+                try? dump.write(contentsOf: Data("\(String(format: "%.2f", elapsed))\t\(transcript.text)\n".utf8))
+            }
+        }
+        // Evaluation hooks: per-update preview dump, and the correction pace.
+        if let seconds = ProcessInfo.processInfo.environment["OPENFLOW_CORRECTION_INTERVAL"].flatMap(Double.init) {
+            live.correctionInterval = seconds
+        }
+        if let seconds = ProcessInfo.processInfo.environment["OPENFLOW_CORRECTION_LAG"].flatMap(Double.init) {
+            live.correctionLag = seconds
         }
         live.onPass = { text in
             let elapsed = Date().timeIntervalSince(startedAt)
@@ -313,7 +328,7 @@ case "live-stream":
             lastText = text
             print(String(format: "  +%5.2fs  %@", elapsed, added.trimmingCharacters(in: .whitespaces)))
         }
-        live.startStreaming(engine: streaming, corrector: { batch }, hints: hints, samples: {
+        live.startStreaming(engine: streaming, corrector: { ProcessInfo.processInfo.environment["OPENFLOW_NO_CORRECTION"] == nil ? batch : nil }, hints: hints, samples: {
             let elapsed = Date().timeIntervalSince(startedAt)
             let available = min(capture.samples.count, Int(elapsed * rate))
             return Array(capture.samples.prefix(available))

@@ -40,4 +40,32 @@ import Testing
         // A range shorter than one frame cuts at its end.
         #expect(StreamingCorrection.quietestPoint(in: samples, from: 990, to: 1000, frame: 20) == 1000)
     }
+
+    @Test func matchesStreamedWordsByLetters() {
+        let stream = ["Google", "deep", "mind", "just", "drop", "a", "new"]
+        // "DeepMind" is one word for the main engine and two in the stream.
+        #expect(StreamingCorrection.matchedStreamCount(stream: stream, from: 0, corrected: ["Google", "DeepMind", "just"]) == 4)
+        // A misheard word still lines up by its neighbours.
+        #expect(StreamingCorrection.matchedStreamCount(stream: stream, from: 4, corrected: ["dropped", "a"]) == 6)
+        #expect(StreamingCorrection.matchedStreamCount(stream: stream, from: 7, corrected: ["x"]) == 7)
+    }
+
+    @Test func keepsOnlyWordsWithAudioAfterThem() {
+        let words = [
+            TimedWord(text: "one", start: 0.0, end: 0.4),
+            TimedWord(text: "two", start: 0.4, end: 0.9),
+            TimedWord(text: "three", start: 1.0, end: 1.5),
+        ]
+        #expect(StreamingCorrection.stableCount(words, windowDuration: 2.4, lag: 1.0) == 2)
+        #expect(StreamingCorrection.stableCount(words, windowDuration: 1.0, lag: 1.0) == 0)
+    }
+
+    @Test func pendingReadingShowsUntilThePhraseIsCommitted() {
+        var correction = StreamingCorrection()
+        correction.setPending(["Google", "DeepMind"], replacingStreamWords: 3)
+        #expect(correction.transcript(for: "Google deep mind just", settled: true).committed == ["Google", "DeepMind", "just"])
+        correction.apply(["Google", "DeepMind", "just."], replacingStreamWords: 4, upTo: 100)
+        #expect(correction.pending.isEmpty)
+        #expect(correction.transcript(for: "Google deep mind just so", settled: true).committed == ["Google", "DeepMind", "just.", "so"])
+    }
 }

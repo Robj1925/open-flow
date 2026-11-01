@@ -26,11 +26,14 @@ public struct LiveTranscript: Equatable, Sendable {
     }
 }
 
-/// Streamed words with finished phrases swapped for the main engine's
-/// reading of the same audio. The streaming model hears only a short window,
-/// so it mishears more than the final pass; re-decoding each phrase at the
-/// pause after it makes the preview match the text that is inserted. Pure
-/// logic, so it is unit-testable.
+/// Streamed words with older stretches swapped for the main engine's reading
+/// of the same audio. The streaming model hears only a short window, so it
+/// mishears more than the final pass. While the user speaks, the main engine
+/// re-decodes the current phrase (from the last pause) about once a second;
+/// words it heard with at least a second of audio after them are shown in
+/// place of the streamed words (`pending`). At each pause the phrase is
+/// decoded once more and committed. Phrases always start at a pause, so no
+/// word is cut in half. Pure logic, so it is unit-testable.
 public struct StreamingCorrection: Sendable {
     /// Main-engine words for the audio before `coveredSamples`.
     public private(set) var corrected: [String] = []
@@ -38,22 +41,75 @@ public struct StreamingCorrection: Sendable {
     public private(set) var coveredStreamWords = 0
     public private(set) var coveredSamples = 0
 
+    /// Main-engine words for the start of the phrase still being spoken.
+    public private(set) var pending: [String] = []
+    public private(set) var pendingStreamWords = 0
+
     public init() {}
 
+    /// Commits a finished phrase (audio up to `sample`).
     public mutating func apply(_ words: [String], replacingStreamWords count: Int, upTo sample: Int) {
         corrected.append(contentsOf: words)
         coveredStreamWords = max(coveredStreamWords, count)
         coveredSamples = max(coveredSamples, sample)
+        pending = []
+        pendingStreamWords = 0
+    }
+
+    /// Shows a provisional reading of the start of the current phrase.
+    public mutating func setPending(_ words: [String], replacingStreamWords count: Int) {
+        pending = words
+        pendingStreamWords = max(count, coveredStreamWords)
     }
 
     /// The preview: corrected phrases, then the streamed words after them.
     public func transcript(for streamText: String, settled: Bool) -> LiveTranscript {
         let streamed = LiveTranscript.streaming(streamText, settled: settled)
-        let rest = Array((streamed.committed + streamed.tentative).dropFirst(coveredStreamWords))
+        let rest = Array((streamed.committed + streamed.tentative).dropFirst(max(coveredStreamWords, pendingStreamWords)))
         guard !settled, let last = rest.last else {
-            return LiveTranscript(committed: corrected + rest, tentative: [])
+            return LiveTranscript(committed: corrected + pending + rest, tentative: [])
         }
-        return LiveTranscript(committed: corrected + rest.dropLast(), tentative: [last])
+        return LiveTranscript(committed: corrected + pending + rest.dropLast(), tentative: [last])
+    }
+
+    /// How many streamed words, counted from `from`, cover the same speech as
+    /// `corrected`. The two models split words differently ("deep mind" and
+    /// "DeepMind"), so this compares the letters, not the word lists.
+    public static func matchedStreamCount(stream: [String], from: Int, corrected: [String]) -> Int {
+        guard from < stream.count else { return stream.count }
+        let target = Array(corrected.map(LiveTranscriptAssembler.key).joined())
+        var best = from, bestCost = Int.max
+        var letters: [Character] = []
+        for end in from...stream.count {
+            if end > from { letters += LiveTranscriptAssembler.key(stream[end - 1]) }
+            let cost = editDistance(letters, target)
+            if cost <= bestCost { best = end; bestCost = cost }
+            if letters.count > target.count + 12 { break }
+        }
+        return best
+    }
+
+    /// How many leading words of a pass are safe to show: each ends at least
+    /// `lag` seconds before the end of the audio, so the model heard what
+    /// follows it.
+    public static func stableCount(_ words: [TimedWord], windowDuration: TimeInterval, lag: TimeInterval) -> Int {
+        words.prefix { $0.end <= windowDuration - lag }.count
+    }
+
+    static func editDistance(_ a: [Character], _ b: [Character]) -> Int {
+        if a.isEmpty { return b.count }
+        if b.isEmpty { return a.count }
+        var row = Array(0...b.count)
+        for i in 1...a.count {
+            var diagonal = row[0]
+            row[0] = i
+            for j in 1...b.count {
+                let above = row[j]
+                row[j] = min(row[j] + 1, row[j - 1] + 1, diagonal + (a[i - 1] == b[j - 1] ? 0 : 1))
+                diagonal = above
+            }
+        }
+        return row[b.count]
     }
 
     /// Start of the quietest `frame`-sample stretch in `samples[from..<to]`:
@@ -209,6 +265,10 @@ public final class LiveTranscriber {
     public var streamingInterval: TimeInterval = 0.08
     /// Quiet time after which the last streamed word counts as complete.
     public var streamingSettleTime: TimeInterval = 0.6
+    /// How often the main engine re-decodes uncorrected audio while speaking.
+    public var correctionInterval: TimeInterval = 1.0
+    /// Words need this much audio after them before a correction keeps them.
+    public var correctionLag: TimeInterval = 1.0
 
     /// Stable-prefix transcript, on the main actor, each time a pass completes.
     public var onUpdate: ((LiveTranscript) -> Void)?
@@ -289,8 +349,8 @@ public final class LiveTranscriber {
     /// shows its monotonic transcript. Nothing is ever rewritten; the newest
     /// word is tentative only while sub-word pieces may still be arriving.
     ///
-    /// When `corrector` returns an engine, each phrase is re-decoded by it at
-    /// the pause that ends the phrase (see `StreamingCorrection`).
+    /// When `corrector` returns an engine, it re-decodes the audio about once
+    /// a second and at each pause (see `StreamingCorrection`).
     public func startStreaming(
         engine: StreamingPreviewEngine,
         corrector: (@MainActor () -> TranscriptionEngine?)? = nil,
@@ -316,6 +376,7 @@ public final class LiveTranscriber {
             var settledShown = true
             var correction = StreamingCorrection()
             var corrections = 0
+            var lastCorrection = Date()
             while !Task.isCancelled {
                 guard let self, self.generation == thisGeneration else { return }
                 let audio = samples()
@@ -371,13 +432,43 @@ public final class LiveTranscriber {
                                 ?? result.text.split(whereSeparator: \.isWhitespace).map(String.init)
                             correction.apply(words, replacingStreamWords: streamWords, upTo: cut)
                             corrections += 1
+                            lastCorrection = Date()
                             if corrections <= 3 {
-                                TimingLog.shared.note("preview phrase \(corrections) re-decoded: \(words.count) words, \(String(format: "%.1f", Double(segment.count) / sampleRate)) s in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+                                TimingLog.shared.note("preview correction \(corrections) at pause: \(words.count) words, \(String(format: "%.1f", Double(segment.count) / sampleRate)) s in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
                             }
                             let corrected = correction.transcript(for: lastText, settled: true)
                             self.onUpdate?(corrected)
                             self.onPartial?(corrected.text)
                         }
+                    }
+                }
+
+                // Still speaking: re-read the phrase so far with the main
+                // engine and show the words that are a second old.
+                let sampleRate = AudioCaptureEngine.targetSampleRate
+                if Date().timeIntervalSince(lastCorrection) >= self.correctionInterval,
+                   fed - correction.coveredSamples >= Int((self.correctionLag + 0.8) * sampleRate),
+                   let mainEngine = corrector?() {
+                    lastCorrection = Date()
+                    let segment = Array(samples()[correction.coveredSamples..<fed])
+                    let duration = Double(segment.count) / sampleRate
+                    let started = Date()
+                    if let result = try? await mainEngine.transcribe(segment, hints: hints),
+                       !Task.isCancelled, self.generation == thisGeneration,
+                       let timed = result.words {
+                        let count = StreamingCorrection.stableCount(timed, windowDuration: duration, lag: self.correctionLag)
+                        let words = timed.prefix(count).map(\.text)
+                        let streamed = lastText.split(whereSeparator: \.isWhitespace).map(String.init)
+                        let matched = StreamingCorrection.matchedStreamCount(
+                            stream: streamed, from: correction.coveredStreamWords, corrected: words)
+                        correction.setPending(words, replacingStreamWords: matched)
+                        corrections += 1
+                        if corrections <= 3 {
+                            TimingLog.shared.note("preview correction \(corrections) while speaking: \(words.count) words, \(String(format: "%.1f", duration)) s in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+                        }
+                        let corrected = correction.transcript(for: lastText, settled: settledShown)
+                        self.onUpdate?(corrected)
+                        self.onPartial?(corrected.text)
                     }
                 }
                 try? await Task.sleep(nanoseconds: UInt64(self.streamingInterval * 1_000_000_000))
