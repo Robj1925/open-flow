@@ -45,11 +45,12 @@
   },
   "featureList": [
     "On-device transcription with Parakeet TDT v3 or Whisper Large v3 Turbo",
-    "Live transcript while you speak, with an optional 320 ms streaming model",
+    "Live transcript while you speak, with an optional 320 ms streaming model checked phrase by phrase by the main model",
     "Read Aloud for selected text with the Kokoro voice",
     "Optional Apple Intelligence cleanup of filler words",
-    "Custom dictionary and searchable local history",
-    "Works in any app and any text field"
+    "Custom dictionary with spoken snippets, and searchable local history",
+    "Pastes into any app and restores your clipboard, with a typed keystroke fallback",
+    "Works in any app and any text field, launches at login"
   ]
 }
 </script>
@@ -436,7 +437,7 @@
       <div class="card col-3" data-reveal>
         <span class="kicker">Live transcript</span>
         <h3>See the words land while you speak.</h3>
-        <p>Words appear on screen as you talk, and what has settled is never rewritten. Turn on the optional streaming model and they show up about a third of a second after you say them.</p>
+        <p>Words appear on screen as you talk. Turn on the optional streaming model and they show up about a third of a second after you say them. A second later, the main model checks each phrase, so the preview matches the text that lands.</p>
         <div class="engine-row">
           <span class="chip"><b>Standard</b> ~1 s, all languages</span>
           <span class="chip"><b>Streaming</b> ~0.3 s, English</span>
@@ -445,23 +446,23 @@
       <div class="card col-3" data-reveal>
         <span class="kicker">Read Aloud</span>
         <h3>Select text, hear it read.</h3>
-        <p>Press <kbd>&#8963;&#8997;R</kbd> on any selected text, or right-click and choose <b>Read Aloud with OpenFlow</b>. The Kokoro voice reads it on the Neural Engine, starting after the first sentence. <kbd>Esc</kbd> stops it.</p>
+        <p>Press <kbd>&#8963;&#8997;R</kbd> on any selected text, or right-click and choose <b>Read Aloud with OpenFlow</b>. The Kokoro voice reads it on the Neural Engine, starting after the first sentence, at the speed you pick. <kbd>Esc</kbd> stops it.</p>
       </div>
       <div class="card col-2" data-reveal>
         <span class="kicker">Custom dictionary</span>
         <h3>Teach it your words.</h3>
-        <p>Names, jargon, and commands, spelled your way.</p>
-        <div class="snippet"><span class="in">"cube cuddle"</span> <span class="arrow">&rarr;</span> <b>kubectl</b></div>
+        <p>Names, jargon, and commands, spelled your way. Snippets turn a short spoken trigger into a full block of text.</p>
+        <div class="snippet"><span class="in">"cube cuddle"</span> <span class="arrow">&rarr;</span> <b>kubectl</b><br><span class="in">"email sign off"</span> <span class="arrow">&rarr;</span> <b>your full signature</b></div>
       </div>
       <div class="card col-2" data-reveal>
         <span class="kicker">Works everywhere</span>
         <h3>Any app, any field.</h3>
-        <p>Editors, browsers, chat, terminals. If you can type into it, you can talk into it.</p>
+        <p>Editors, browsers, chat, terminals. If you can type into it, you can talk into it. Your clipboard is put back after every paste, and apps that block paste can get typed keystrokes instead.</p>
       </div>
       <div class="card col-2" data-reveal>
         <span class="kicker">Your rhythm</span>
         <h3>Hold or toggle.</h3>
-        <p>Hold <kbd>fn</kbd> and release, or quick-tap to go hands-free. <kbd>Esc</kbd> cancels. Searchable history, all on disk.</p>
+        <p>Hold <kbd>fn</kbd> and release, or quick-tap to go hands-free. <kbd>Esc</kbd> cancels. Searchable history, all on disk. Starts at login if you want it to.</p>
       </div>
     </div>
   </section>

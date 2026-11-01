@@ -20,7 +20,7 @@ Open-source, local-only voice dictation for macOS. Hold a key, speak, release â€
 
 - **System-wide dictation**: works in any app â€” editors, browsers, chat, terminals
 - **Hold or toggle**: hold `fn` (default) and release to insert, or quick-tap to toggle hands-free; `Esc` cancels
-- **Live transcript**: words pop up on screen while you are still speaking, so you can see the dictation land before you let go. Settled words stay put; the tail still being decided is dimmed. Optionally switch the preview to the [Parakeet Unified](https://huggingface.co/FluidInference/parakeet-unified-en-0.6b-coreml) streaming model (English, about 610 MB, Settings > Models) and words appear about a third of a second after you say them. Toggle in Settings.
+- **Live transcript**: words pop up on screen while you are still speaking, so you can see the dictation land before you let go. Settled words stay put; the tail still being decided is dimmed. Optionally switch the preview to the [Parakeet Unified](https://huggingface.co/FluidInference/parakeet-unified-en-0.6b-coreml) streaming model (English, about 610 MB, Settings > Models) and words appear about a third of a second after you say them. With streaming on, the main model re-reads each phrase about a second behind you and at every pause, so the preview matches the text that is inserted. Toggle in Settings.
 - **Two local engines**, switchable in Settings:
   - **Parakeet TDT v3** (default): the fastest engine, best English accuracy, and it also covers 24 European languages. Via [FluidAudio](https://github.com/FluidInference/FluidAudio).
   - **Whisper Large v3 Turbo**: the broad multilingual fallback, roughly 100 languages including Chinese, Japanese, Korean, Arabic, and Hindi. Via [WhisperKit](https://github.com/argmaxinc/argmax-oss-swift).
@@ -29,7 +29,8 @@ Open-source, local-only voice dictation for macOS. Hold a key, speak, release â€
 - **Custom dictionary & snippets**: teach it "cube cuddle" â†’ `kubectl`, or expand spoken triggers into whole blocks
 - **Hallucination filtering**: silence never injects "Thank you." into your editor
 - **Local history**: searchable transcript log in SQLite, on your disk only
-- **Clipboard-safe**: pastes via a transient clipboard entry (ignored by clipboard managers) and restores what you had copied
+- **Clipboard-safe**: pastes via a transient clipboard entry (ignored by clipboard managers) and restores what you had copied only after the target app has read the paste, so a busy app never pastes your old clipboard. Apps that block paste can get typed keystrokes instead
+- **Read Aloud speed and launch at login**: both in Settings
 
 ## Screenshots
 
