@@ -11,7 +11,7 @@ Open-source, local-only voice dictation for macOS. Hold a key, speak, release â€
 </p>
 
 <p align="center">
-  <img src="docs/images/demo.gif" alt="OpenFlow dictation demo: hold the key, speak, and the transcribed sentence appears in the focused text field" width="820">
+  <img src="docs/images/demo.gif" alt="OpenFlow dictation demo: hold the key and speak, watch the words appear in the live transcript, and the sentence lands in the focused text field" width="820">
 </p>
 
 <p align="center"><sub>Hold the key, speak, release. The transcript lands right where your cursor is.</sub></p>
