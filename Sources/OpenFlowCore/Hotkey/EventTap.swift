@@ -1,7 +1,7 @@
 import AppKit
 import CoreGraphics
 
-/// Thin wrapper around a session CGEventTap for keyboard events.
+/// Thin wrapper around a session CGEventTap for keyboard and extra mouse button events.
 ///
 /// Resilience: re-enables itself when macOS disables the tap (timeout or user
 /// input), runs a watchdog, and rebuilds after system wake — event taps are
@@ -34,6 +34,8 @@ public final class EventTap {
             (1 << CGEventType.flagsChanged.rawValue)
             | (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.keyUp.rawValue)
+            | (1 << CGEventType.otherMouseDown.rawValue)
+            | (1 << CGEventType.otherMouseUp.rawValue)
 
         let callback: CGEventTapCallBack = { _, type, event, refcon in
             guard let refcon else { return Unmanaged.passUnretained(event) }

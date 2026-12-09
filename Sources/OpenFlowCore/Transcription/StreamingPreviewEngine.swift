@@ -108,6 +108,22 @@ public actor StreamingPreviewEngine {
     public func beginSession() async throws {
         guard isLoaded else { throw Self.notLoaded }
         try await manager.reset()
+        tokens.removeAll()
+    }
+
+    /// Every token streamed in this session, with its time.
+    private var tokens: [TokenTiming] = []
+
+    /// Feeds newly captured samples and returns the words streamed so far,
+    /// with times in seconds from the start of the session.
+    public func feedWords(_ samples: [Float]) async throws -> [TimedWord] {
+        guard isLoaded else { throw Self.notLoaded }
+        if !samples.isEmpty {
+            try await manager.appendAudio(Self.buffer(from: samples))
+        }
+        try await manager.processBufferedAudio()
+        tokens += await manager.consumeTokenTimings()
+        return FluidAudioEngine.words(from: tokens) ?? []
     }
 
     /// Feeds newly captured 16 kHz mono samples and returns the transcript so

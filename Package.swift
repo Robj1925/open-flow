@@ -11,7 +11,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/argmaxinc/argmax-oss-swift", from: "1.0.0"),
-        .package(url: "https://github.com/FluidInference/FluidAudio", from: "0.15.0"),
+        .package(url: "https://github.com/FluidInference/FluidAudio", from: "0.18.6"),
     ],
     targets: [
         // Objective-C shim: the only way to catch NSException (AVAudioEngine

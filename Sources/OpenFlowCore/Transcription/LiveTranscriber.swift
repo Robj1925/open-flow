@@ -49,7 +49,7 @@ public struct StreamingCorrection: Sendable {
 
     /// Commits a finished phrase (audio up to `sample`).
     public mutating func apply(_ words: [String], replacingStreamWords count: Int, upTo sample: Int) {
-        corrected.append(contentsOf: words)
+        corrected = Self.joined(corrected, words)
         coveredStreamWords = max(coveredStreamWords, count)
         coveredSamples = max(coveredSamples, sample)
         pending = []
@@ -67,9 +67,43 @@ public struct StreamingCorrection: Sendable {
         let streamed = LiveTranscript.streaming(streamText, settled: settled)
         let rest = Array((streamed.committed + streamed.tentative).dropFirst(max(coveredStreamWords, pendingStreamWords)))
         guard !settled, let last = rest.last else {
-            return LiveTranscript(committed: corrected + pending + rest, tentative: [])
+            return LiveTranscript(committed: Self.joined(corrected, pending) + rest, tentative: [])
         }
-        return LiveTranscript(committed: corrected + pending + rest.dropLast(), tentative: [last])
+        return LiveTranscript(committed: Self.joined(corrected, pending) + rest.dropLast(), tentative: [last])
+    }
+
+    /// Whether a main-engine reading can replace these streamed words. On a
+    /// short phrase Parakeet v3 sometimes returns nothing or one stray word
+    /// ("Yeah." for "current session"). Applying that would delete words the
+    /// stream heard correctly, so a reading with less than half the letters
+    /// is refused and the phrase is tried again with more audio.
+    public static func isPlausible(_ corrected: [String], replacing stream: some Collection<String>) -> Bool {
+        let streamLetters = stream.map(LiveTranscriptAssembler.key).joined().count
+        guard streamLetters > 0 else { return true }
+        let correctedLetters = corrected.map(LiveTranscriptAssembler.key).joined().count
+        return correctedLetters * 2 >= streamLetters
+    }
+
+    /// Joins two phrases that were decoded one at a time. The main engine
+    /// ends every phrase with a period and starts it with a capital, because
+    /// each one is all the audio it saw ("check. Kerry. Code."). Between
+    /// phrases that is noise, so the period goes and the next word is lower
+    /// cased ("I" and words with more capitals, such as names, stay).
+    public static func joined(_ head: [String], _ tail: [String]) -> [String] {
+        guard var last = head.last, var first = tail.first else { return head + tail }
+        var head = head, tail = tail
+        if last.hasSuffix("."), !last.hasSuffix("..") {
+            last.removeLast()
+            head[head.count - 1] = last
+            let letters = first.filter(\.isLetter)
+            let isPronounI = letters == "I" || first.hasPrefix("I'")
+            let capitals = letters.filter(\.isUppercase).count
+            if !isPronounI, capitals == 1, letters.first?.isUppercase == true {
+                first = first.prefix(1).lowercased() + first.dropFirst()
+                tail[0] = first
+            }
+        }
+        return head + tail
     }
 
     /// How many streamed words, counted from `from`, cover the same speech as
@@ -229,6 +263,29 @@ public struct LiveTranscriptAssembler: Sendable {
         windowStart += (timings[cut].end + timings[cut + 1].start) / 2
     }
 
+    /// Starts decoding at `seconds` instead of at the start of the recording.
+    /// Only used before anything was frozen, to skip the room noise before
+    /// the first word.
+    public mutating func skipLeadingAudio(to seconds: TimeInterval) {
+        guard frozen.isEmpty, committed.isEmpty else { return }
+        windowStart = max(windowStart, seconds)
+    }
+
+    /// Drops the words that end within `edgeGuard` seconds of the end of the
+    /// window. Speech that runs into the window edge is cut mid-word, and the
+    /// model guesses a whole word from the fragment ("you." for "usage").
+    /// Those guesses flash on screen and then change, which reads as the
+    /// preview making things up. Without timings nothing is dropped.
+    public static func droppingEdgeWords(
+        _ words: [String], timings: [TimedWord]?, windowDuration: TimeInterval, edgeGuard: TimeInterval
+    ) -> (words: [String], timings: [TimedWord]?) {
+        guard edgeGuard > 0, let timings, timings.count == words.count else { return (words, timings) }
+        let limit = windowDuration - edgeGuard
+        var keep = timings.count
+        while keep > 0, timings[keep - 1].end > limit { keep -= 1 }
+        return (Array(words.prefix(keep)), Array(timings.prefix(keep)))
+    }
+
     /// Words compare without case or punctuation, so "hello" and "Hello,"
     /// count as agreement.
     static func key(_ word: String) -> String {
@@ -239,6 +296,51 @@ public struct LiveTranscriptAssembler: Sendable {
         var n = 0
         while n < a.count, n < b.count, key(a[n]) == key(b[n]) { n += 1 }
         return n
+    }
+}
+
+/// Finds where speech starts in a recording, so the preview does not decode
+/// room noise. Before the first word the model has nothing real to hear, and
+/// it guesses a word from the noise ("Yeah.").
+public enum SpeechOnset {
+    /// Length of one analysis frame.
+    public static let frameSeconds: TimeInterval = 0.05
+    /// Speech must stay loud for this many frames in a row (100 ms).
+    public static let framesNeeded = 2
+    /// Floor for the speech threshold, so a near-silent room does not count.
+    public static let minimumThreshold: Float = 0.002
+    /// Speech must be this many times louder than the room noise.
+    public static let noiseFactor: Float = 2.5
+    /// The threshold never goes above this, so a speaker who starts talking
+    /// at once (no quiet audio to measure the room) is still detected. Quiet
+    /// USB mics put speech near 0.007.
+    public static let maximumThreshold: Float = 0.003
+
+    /// Sample index where speech starts, or nil when there is no speech yet.
+    public static func find(in samples: [Float], sampleRate: Double) -> Int? {
+        let frame = Int(frameSeconds * sampleRate)
+        guard frame > 0, samples.count >= frame * framesNeeded else { return nil }
+        var levels: [Float] = []
+        levels.reserveCapacity(samples.count / frame)
+        var i = 0
+        while i + frame <= samples.count {
+            var sum: Float = 0
+            for j in i..<(i + frame) { sum += samples[j] * samples[j] }
+            levels.append((sum / Float(frame)).squareRoot())
+            i += frame
+        }
+        // Room noise: the quietest run of frames so far.
+        var floor = Float.greatestFiniteMagnitude
+        for i in 0...(levels.count - framesNeeded) {
+            floor = min(floor, levels[i..<(i + framesNeeded)].reduce(0, +) / Float(framesNeeded))
+        }
+        let threshold = max(minimumThreshold, min(maximumThreshold, floor * noiseFactor))
+        var run = 0
+        for (index, level) in levels.enumerated() {
+            run = level >= threshold ? run + 1 : 0
+            if run == framesNeeded { return (index - framesNeeded + 1) * frame }
+        }
+        return nil
     }
 }
 
@@ -259,10 +361,19 @@ public final class LiveTranscriber {
     public var minimumAudio: TimeInterval = 0.45
     /// A pass runs only when at least this much new audio arrived.
     public var minimumNewAudio: TimeInterval = 0.2
+    /// Words that end this close to the newest audio are not shown yet: the
+    /// speaker may still be in the middle of them.
+    public var edgeGuard: TimeInterval = 0.3
+    /// Passes wait for speech; decoding starts this long before the onset so
+    /// a soft first word that the detector missed is still decoded.
+    public var onsetPreRoll: TimeInterval = 1.0
+    /// Nothing shows until two passes agree on the first word. One pass on a
+    /// fraction of a second of audio is often a guess.
+    public var requireConfirmedStart = true
 
     /// Poll interval for the streaming mode; the recognizer decides when it has
     /// a full chunk to decode.
-    public var streamingInterval: TimeInterval = 0.08
+    public var streamingInterval: TimeInterval = 0.04
     /// Quiet time after which the last streamed word counts as complete.
     public var streamingSettleTime: TimeInterval = 0.6
     /// How often the main engine re-decodes uncorrected audio while speaking.
@@ -282,7 +393,7 @@ public final class LiveTranscriber {
 
     public init() {}
 
-    public var isRunning: Bool { task != nil }
+    public var isRunning: Bool { task != nil || readTask != nil }
 
     /// Starts polling. `engine` is asked for each pass so a model that
     /// finishes loading mid-recording joins in; return nil to skip a pass.
@@ -292,6 +403,7 @@ public final class LiveTranscriber {
         samples: @escaping @Sendable () -> [Float]
     ) {
         stop()
+        clearAligned()
         generation += 1
         let thisGeneration = generation
         let sampleRate = AudioCaptureEngine.targetSampleRate
@@ -299,9 +411,20 @@ public final class LiveTranscriber {
             var assembler = LiveTranscriptAssembler()
             var lastCount = 0
             var passes = 0
+            var heardSpeech = false
             while !Task.isCancelled {
                 guard let self, self.generation == thisGeneration else { return }
                 let audio = samples()
+                if !heardSpeech {
+                    guard let onset = SpeechOnset.find(in: audio, sampleRate: sampleRate) else {
+                        try? await Task.sleep(nanoseconds: UInt64(0.05 * 1_000_000_000))
+                        continue
+                    }
+                    heardSpeech = true
+                    let start = max(0, Double(onset) / sampleRate - self.onsetPreRoll)
+                    assembler.skipLeadingAudio(to: start)
+                    TimingLog.shared.note("live: speech starts at \(String(format: "%.2f", Double(onset) / sampleRate)) s")
+                }
                 let windowStart = min(Int(assembler.windowStart * sampleRate), audio.count)
                 let window = Array(audio[windowStart...])
                 let needed = Int(self.minimumAudio * sampleRate)
@@ -320,14 +443,26 @@ public final class LiveTranscriber {
                     if let result = try? await engine.transcribe(window, hints: hints),
                        !Task.isCancelled, self.generation == thisGeneration {
                         passes += 1
-                        let words = result.words?.map(\.text)
+                        if result.text.isEmpty {
+                            // Parakeet sometimes decodes a short window that
+                            // ends on speech to nothing. Keep what is on screen.
+                            try? await Task.sleep(nanoseconds: UInt64(self.interval * 1_000_000_000))
+                            continue
+                        }
+                        let allWords = result.words?.map(\.text)
                             ?? result.text.split(whereSeparator: \.isWhitespace).map(String.init)
-                        let timings = result.words?.count == words.count ? result.words : nil
+                        let windowDuration = Double(window.count) / sampleRate
+                        let (words, timings) = LiveTranscriptAssembler.droppingEdgeWords(
+                            allWords,
+                            timings: result.words?.count == allWords.count ? result.words : nil,
+                            windowDuration: windowDuration,
+                            edgeGuard: self.edgeGuard
+                        )
                         let windowBefore = assembler.windowStart
                         let transcript = assembler.ingest(
                             words: words,
                             timings: timings,
-                            windowDuration: Double(window.count) / sampleRate
+                            windowDuration: windowDuration
                         )
                         if assembler.windowStart != windowBefore {
                             TimingLog.shared.note("live window cut: decoding from \(String(format: "%.1f", assembler.windowStart)) s, \(assembler.frozen.count) words frozen")
@@ -336,8 +471,10 @@ public final class LiveTranscriber {
                             TimingLog.shared.note("live pass \(passes): \(Int(Date().timeIntervalSince(started) * 1000)) ms for \(String(format: "%.1f", Double(window.count) / sampleRate)) s of audio")
                         }
                         self.onPass?(words.joined(separator: " "))
-                        self.onUpdate?(transcript)
-                        self.onPartial?(transcript.text)
+                        let shown = self.requireConfirmedStart && transcript.committed.isEmpty
+                            ? LiveTranscript() : transcript
+                        self.onUpdate?(shown)
+                        self.onPartial?(shown.text)
                     }
                 }
                 try? await Task.sleep(nanoseconds: UInt64(self.interval * 1_000_000_000))
@@ -358,6 +495,7 @@ public final class LiveTranscriber {
         samples: @escaping @Sendable () -> [Float]
     ) {
         stop()
+        clearAligned()
         generation += 1
         let thisGeneration = generation
         task = Task { [weak self] in
@@ -430,6 +568,12 @@ public final class LiveTranscriber {
                            !Task.isCancelled, self.generation == thisGeneration {
                             let words = result.words?.map(\.text)
                                 ?? result.text.split(whereSeparator: \.isWhitespace).map(String.init)
+                            let replaced = lastText.split(whereSeparator: \.isWhitespace)
+                                .dropFirst(correction.coveredStreamWords).map(String.init)
+                            if !StreamingCorrection.isPlausible(words, replacing: replaced) {
+                                // Tried again at the next pause, with more audio.
+                                TimingLog.shared.note("preview correction refused: \(words.count) words for \(replaced.count) streamed")
+                            } else {
                             correction.apply(words, replacingStreamWords: streamWords, upTo: cut)
                             corrections += 1
                             lastCorrection = Date()
@@ -439,6 +583,7 @@ public final class LiveTranscriber {
                             let corrected = correction.transcript(for: lastText, settled: true)
                             self.onUpdate?(corrected)
                             self.onPartial?(corrected.text)
+                            }
                         }
                     }
                 }
@@ -461,7 +606,9 @@ public final class LiveTranscriber {
                         let streamed = lastText.split(whereSeparator: \.isWhitespace).map(String.init)
                         let matched = StreamingCorrection.matchedStreamCount(
                             stream: streamed, from: correction.coveredStreamWords, corrected: words)
-                        correction.setPending(words, replacingStreamWords: matched)
+                        if StreamingCorrection.isPlausible(words, replacing: streamed[min(correction.coveredStreamWords, matched)..<matched]) {
+                            correction.setPending(words, replacingStreamWords: matched)
+                        }
                         corrections += 1
                         if corrections <= 3 {
                             TimingLog.shared.note("preview correction \(corrections) while speaking: \(words.count) words, \(String(format: "%.1f", duration)) s in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
@@ -479,11 +626,222 @@ public final class LiveTranscriber {
         }
     }
 
+    // MARK: - Aligned mode
+
+    /// See `AlignedPreview.confirmWithTwoReads`.
+    public var confirmWithTwoReads = true
+    /// Pause between two reads of the open part by the dictation model.
+    public var readInterval: TimeInterval = 0.15
+    /// State of the aligned preview. After `stop()` it still holds the last
+    /// state, so the final transcript can reuse the frozen words.
+    public private(set) var aligned = AlignedPreview()
+    /// Whether `aligned` describes the dictation that just ended.
+    public private(set) var alignedActive = false
+    private var readTask: Task<Void, Never>?
+
+    /// Aligned mode: the dictation model re-reads the open part of the
+    /// recording back to back, and the streaming model (when given) shows the
+    /// newest words in between. See `AlignedPreview`.
+    public func startAligned(
+        streaming: StreamingPreviewEngine?,
+        reader: @escaping @MainActor () -> TranscriptionEngine?,
+        hints: TranscriptionHints,
+        samples: @escaping @Sendable () -> [Float]
+    ) {
+        stop()
+        generation += 1
+        let thisGeneration = generation
+        let rate = AudioCaptureEngine.targetSampleRate
+        aligned = AlignedPreview()
+        if let lag = Self.environmentLag { aligned.lag = lag }
+        aligned.confirmWithTwoReads = confirmWithTwoReads
+        if let flag = ProcessInfo.processInfo.environment["OPENFLOW_CONFIRM"] { aligned.confirmWithTwoReads = flag == "1" }
+        if let flag = ProcessInfo.processInfo.environment["OPENFLOW_KEEP_TEXT"] { aligned.keepShownText = flag == "1" }
+        if let window = ProcessInfo.processInfo.environment["OPENFLOW_ALIGNED_WINDOW"].flatMap(Double.init) {
+            // Evaluation hook: the longest open part before a cut.
+            aligned.forceCutAfter = window
+            aligned.hardCutAfter = window + 2
+            aligned.keepSeconds = min(aligned.keepSeconds, window / 2)
+            if window > 1000 { aligned.keepSeconds = window }
+        }
+        alignedActive = true
+        var streamWords: [TimedWord] = []
+        var lastShown = LiveTranscript()
+
+        func publish() {
+            guard generation == thisGeneration else { return }
+            let transcript = aligned.transcript(stream: streamWords)
+            guard transcript != lastShown else { return }
+            lastShown = transcript
+            onUpdate?(transcript)
+            onPartial?(transcript.text)
+        }
+
+        if let streaming {
+            task = Task { [weak self] in
+                do {
+                    try await streaming.beginSession()
+                } catch {
+                    TimingLog.shared.note("stream: session start failed: \(error.localizedDescription)")
+                    return
+                }
+                var fed = 0
+                var feeds = 0
+                var feedTotal: TimeInterval = 0
+                var feedMax: TimeInterval = 0
+                while !Task.isCancelled {
+                    guard let self, self.generation == thisGeneration else { return }
+                    let audio = samples()
+                    if audio.count > fed {
+                        let new = Array(audio[fed...])
+                        fed = audio.count
+                        let started = Date()
+                        if let words = try? await streaming.feedWords(new), self.generation == thisGeneration {
+                            let took = Date().timeIntervalSince(started)
+                            feeds += 1
+                            feedTotal += took
+                            feedMax = max(feedMax, took)
+                            if words != streamWords {
+                                streamWords = words
+                                publish()
+                            }
+                        }
+                    }
+                    try? await Task.sleep(nanoseconds: UInt64(self.streamingInterval * 1_000_000_000))
+                }
+                if feeds > 0 {
+                    TimingLog.shared.note("stream summary: \(feeds) feeds, avg \(Int(feedTotal / Double(feeds) * 1000)) ms, max \(Int(feedMax * 1000)) ms, \(String(format: "%.1f", Double(fed) / rate)) s of audio")
+                }
+            }
+        }
+
+        readTask = Task { [weak self] in
+            var reads = 0
+            var heardSpeech = false
+            var lastReadEnd = 0
+            while !Task.isCancelled {
+                guard let self, self.generation == thisGeneration else { return }
+                let audio = samples()
+                if !heardSpeech {
+                    guard SpeechOnset.find(in: audio, sampleRate: rate) != nil else {
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                        continue
+                    }
+                    heardSpeech = true
+                }
+                let start = self.aligned.windowStart
+                let from = min(Int(start * rate), audio.count)
+                // A read needs some audio, and new audio since the last one.
+                guard audio.count - from >= Int(0.5 * rate), audio.count - lastReadEnd >= Int(0.08 * rate),
+                      let engine = reader() else {
+                    try? await Task.sleep(nanoseconds: 40_000_000)
+                    continue
+                }
+                let segment = Array(audio[from...])
+                lastReadEnd = audio.count
+                let started = Date()
+                guard let result = try? await engine.transcribe(segment, hints: hints),
+                      !Task.isCancelled, self.generation == thisGeneration else { continue }
+                reads += 1
+                if reads <= 3 || reads % 20 == 0 {
+                    TimingLog.shared.note("read \(reads): \(Int(Date().timeIntervalSince(started) * 1000)) ms for \(String(format: "%.1f", Double(segment.count) / rate)) s from \(String(format: "%.1f", start)) s")
+                }
+                let words = result.words
+                    ?? result.text.split(whereSeparator: \.isWhitespace).map { TimedWord(text: String($0), start: 0, end: 0) }
+                let frozenBefore = self.aligned.frozen.count
+                self.aligned.ingest(words: words, start: start, duration: Double(segment.count) / rate) { from, to in
+                    Self.quietCut(in: audio, from: from, to: to, rate: rate)
+                }
+                if self.aligned.frozen.count != frozenBefore {
+                    TimingLog.shared.note("read window cut: from \(String(format: "%.1f", self.aligned.windowStart)) s, \(self.aligned.frozen.count) words frozen")
+                }
+                self.onPass?(result.text)
+                publish()
+                try? await Task.sleep(nanoseconds: UInt64(self.readInterval * 1_000_000_000))
+            }
+        }
+    }
+
+    /// Final words for the dictation that just ended, reusing the frozen part
+    /// of the aligned preview: only the open part is read again. Returns nil
+    /// when the aligned mode was not running.
+    public func finalAligned(
+        samples: [Float], engine: TranscriptionEngine, hints: TranscriptionHints
+    ) async throws -> EngineResult? {
+        guard alignedActive else { return nil }
+        let snapshot = aligned
+        let rate = AudioCaptureEngine.targetSampleRate
+        let from = min(Int(snapshot.windowStart * rate), samples.count)
+        let started = Date()
+        var open = try await engine.transcribe(Array(samples[from...]), hints: hints)
+        var openWords = open.words ?? open.text.split(whereSeparator: \.isWhitespace).map {
+            TimedWord(text: String($0), start: 0, end: 0)
+        }
+        if openWords.isEmpty, !snapshot.latest.isEmpty {
+            // The last read heard words here; never paste less than the
+            // preview showed.
+            TimingLog.shared.note("final read of the open part was empty; using the last preview read")
+            openWords = snapshot.latest.map {
+                TimedWord(text: $0.text, start: $0.start - snapshot.windowStart, end: $0.end - snapshot.windowStart)
+            }
+        }
+        let words = snapshot.finalWords(open: openWords)
+        open.text = words.map(\.text).joined(separator: " ")
+        open.words = words
+        open.processingTime = Date().timeIntervalSince(started)
+        return open
+    }
+
+    /// The quietest 20 ms of `audio` between two times, and whether it is
+    /// quiet enough to cut at: close to the room noise, not inside speech.
+    nonisolated static func quietCut(in audio: [Float], from: TimeInterval, to: TimeInterval, rate: Double) -> (at: TimeInterval, quiet: Bool) {
+        let frame = Int(0.02 * rate)
+        let lower = max(0, Int(from * rate)), upper = min(audio.count, Int(to * rate))
+        guard upper - lower >= frame else { return ((from + to) / 2, false) }
+        var best = lower, bestEnergy = Float.infinity
+        var i = lower
+        while i + frame <= upper {
+            var sum: Float = 0
+            for j in i..<(i + frame) { sum += audio[j] * audio[j] }
+            if sum < bestEnergy { bestEnergy = sum; best = i }
+            i += frame / 2
+        }
+        let rms = (bestEnergy / Float(frame)).squareRoot()
+        let floor = FluidAudioEngine.noiseFloor(audio)
+        let threshold = max(floor * 3, 0.004)
+        var quiet = rms <= threshold
+        // The model can miss a word in the gap ("winner here. Drop" read as
+        // "winner. Drop"): no speech may lie between the earlier word and the
+        // cut, or that word would fall out of every later read.
+        let speechLevel = max(floor * 6, 0.008)
+        var k = min(upper, lower + Int(0.15 * rate))
+        while quiet, k + frame <= best {
+            var sum: Float = 0
+            for j in k..<(k + frame) { sum += audio[j] * audio[j] }
+            if (sum / Float(frame)).squareRoot() > speechLevel { quiet = false }
+            k += frame / 2
+        }
+        return (Double(best + frame / 2) / rate, quiet)
+    }
+
+    /// Evaluation hook: `OPENFLOW_READ_LAG` overrides the settle lag.
+    nonisolated static var environmentLag: TimeInterval? {
+        ProcessInfo.processInfo.environment["OPENFLOW_READ_LAG"].flatMap(Double.init)
+    }
+
     /// Stops polling. A pass already inside the engine finishes on its own but
     /// its result is dropped.
     public func stop() {
         generation += 1
         task?.cancel()
         task = nil
+        readTask?.cancel()
+        readTask = nil
+    }
+
+    /// Forgets the aligned state of the last dictation.
+    public func clearAligned() {
+        alignedActive = false
+        aligned = AlignedPreview()
     }
 }

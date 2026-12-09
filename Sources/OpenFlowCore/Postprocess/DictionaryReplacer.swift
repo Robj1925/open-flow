@@ -27,6 +27,11 @@ public struct DictionaryReplacer: TranscriptStage {
     }
 
     public func process(_ text: String, context: DictationContext) async -> String {
+        apply(text)
+    }
+
+    /// Synchronous form, also used on the live preview.
+    public func apply(_ text: String) -> String {
         let active = rules.filter { !$0.spoken.isEmpty }
         guard !active.isEmpty else { return text }
 

@@ -37,12 +37,24 @@ private struct GeneralSettingsView: View {
                         Text(key.displayName).tag(key)
                     }
                 }
+                Toggle("Also use the middle mouse button", isOn: $settings.middleClickEnabled)
+                if settings.middleClickEnabled {
+                    Text("Click the scroll wheel to dictate, with the same hold or tap rules as the key. The middle click is not sent to the app under the pointer while this is on.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
                 Picker("Activation", selection: $settings.activationMode) {
                     Text("Auto (hold or quick-tap to toggle)").tag(ActivationMode.auto)
                     Text("Hold to talk").tag(ActivationMode.hold)
                     Text("Toggle (tap to start/stop)").tag(ActivationMode.toggle)
                 }
                 Toggle("Show words on screen as you speak", isOn: $settings.livePreviewEnabled)
+                Toggle("Spoken punctuation (say “comma”, “period”, “slash”)", isOn: $settings.spokenPunctuationEnabled)
+                if settings.spokenPunctuationEnabled {
+                    Text("“Hello comma world period” becomes “Hello, world.” and “slash help” becomes “/help”. Talking about the word keeps it: “the trial period”, “press the slash key”. English only.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
                 Picker("Language", selection: $settings.language) {
                     ForEach(languages, id: \.code) { language in
                         Text(language.name).tag(language.code)
@@ -96,6 +108,7 @@ private struct GeneralSettingsView: View {
         }
         .formStyle(.grouped)
         .onChange(of: settings.hotkey) { _, _ in controller.settingsChanged() }
+        .onChange(of: settings.middleClickEnabled) { _, _ in controller.settingsChanged() }
         .onChange(of: settings.soundsEnabled) { _, _ in controller.settingsChanged() }
     }
 
@@ -267,7 +280,7 @@ private struct ModelsSettingsView: View {
             } header: {
                 Text("Live preview")
             } footer: {
-                Text("A true streaming recognizer: words appear about a third of a second after you say them and are never rewritten. English only, \(StreamingPreviewEngine.approxSize) per latency tier, loaded next to the dictation model. Off, the preview re-runs the dictation model on the audio so far.")
+                Text("A true streaming recognizer: the newest words appear, dimmed, about a quarter of a second after you say them. With Parakeet v3, the dictation model re-reads your speech a few times a second, and the words it settles turn solid and are the words that get inserted. English only, \(StreamingPreviewEngine.approxSize) per latency tier, loaded next to the dictation model. Off, the preview shows only the dictation model's reads.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

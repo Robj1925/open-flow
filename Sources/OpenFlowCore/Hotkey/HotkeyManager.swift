@@ -92,6 +92,10 @@ public enum ReadAloudHotkey: String, Codable, CaseIterable, Sendable {
 /// Turns raw tap events into semantic hotkey-down / hotkey-up / esc signals.
 public final class HotkeyManager {
     public var hotkey: DictationHotkey = .fn
+    /// Also start dictation with the middle mouse button (scroll wheel click).
+    /// Works next to `hotkey`. While on, the middle click is swallowed so the
+    /// app under the pointer does not see it.
+    public var middleMouseEnabled = false
     public var readAloudHotkey: ReadAloudHotkey = .controlOptionR
     /// Read Aloud chord pressed (main thread). The keystroke is swallowed.
     public var onReadAloudHotkey: (() -> Void)?
@@ -106,6 +110,12 @@ public final class HotkeyManager {
 
     private let tap = EventTap()
     private var pressedAt: Date?
+    /// The middle button is down and its press was swallowed.
+    private var middleDown = false
+    /// The current press started with the middle button (not the keyboard key).
+    private var middleOwnsPress = false
+    /// CGEvent mouse button number of the scroll wheel click.
+    private static let middleButton: Int64 = 2
 
     public init() {
         tap.handler = { [weak self] event, type in
@@ -127,7 +137,8 @@ public final class HotkeyManager {
     public var isRunning: Bool { tap.isRunning }
     public var canSwallowEvents: Bool { !tap.isListenOnly }
 
-    private func handle(_ event: CGEvent, type: CGEventType) -> Bool {
+    /// The tap callback. Public so tests can feed it synthetic events.
+    public func handle(_ event: CGEvent, type: CGEventType) -> Bool {
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
 
         switch type {
@@ -137,7 +148,7 @@ public final class HotkeyManager {
             if isDown, pressedAt == nil {
                 pressedAt = Date()
                 onHotkeyDown?()
-            } else if !isDown, let started = pressedAt {
+            } else if !isDown, !middleOwnsPress, let started = pressedAt {
                 pressedAt = nil
                 onHotkeyUp?(Date().timeIntervalSince(started))
             }
@@ -153,7 +164,28 @@ public final class HotkeyManager {
             return true // swallow the dedicated dictation key
 
         case .keyUp where !hotkey.isModifier && keyCode == hotkey.keyCode:
-            if let started = pressedAt {
+            if !middleOwnsPress, let started = pressedAt {
+                pressedAt = nil
+                onHotkeyUp?(Date().timeIntervalSince(started))
+            }
+            return true
+
+        case .otherMouseDown where middleMouseEnabled
+            && event.getIntegerValueField(.mouseEventButtonNumber) == Self.middleButton:
+            guard !middleDown else { return true }
+            middleDown = true
+            if pressedAt == nil {
+                pressedAt = Date()
+                middleOwnsPress = true
+                onHotkeyDown?()
+            }
+            return true // swallow: no middle click reaches the app
+
+        case .otherMouseUp where middleDown
+            && event.getIntegerValueField(.mouseEventButtonNumber) == Self.middleButton:
+            middleDown = false
+            if middleOwnsPress, let started = pressedAt {
+                middleOwnsPress = false
                 pressedAt = nil
                 onHotkeyUp?(Date().timeIntervalSince(started))
             }

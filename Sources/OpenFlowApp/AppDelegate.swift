@@ -32,7 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshHUD() }
             .store(in: &cancellables)
-        // The live transcript grows word by word; re-fit the panel each time.
+        // The preview window shows at the first words; it never resizes.
         state.controller.$liveTranscript
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
@@ -51,6 +51,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.recoverMicrophoneGrant(after: failure)
         }
 
+        if let demo = ProcessInfo.processInfo.environment["OPENFLOW_HUD_DEMO"] {
+            if !demo.isEmpty, demo != "1" { recordHUDFrames(into: demo) }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                await self.state.controller.runPreviewDemo()
+            }
+            return
+        }
         if state.settings.onboardingCompleted, state.permissions.allEssentialGranted {
             state.controller.start()
         } else {
@@ -104,6 +112,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Demo only: saves the preview window's content every 50 ms as PNG.
+    private func recordHUDFrames(into directory: String) {
+        try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        var frame = 0
+        Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let panel = self.previewPanel, let view = panel.contentView else { return }
+                frame += 1
+                guard panel.isVisible, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+                view.cacheDisplay(in: view.bounds, to: rep)
+                let path = String(format: "%@/f%04d-a%.2f.png", directory, frame, panel.alphaValue)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+            }
+        }
+    }
+
     // MARK: - HUD lifecycle
 
     /// The live transcript is visible from the first captured buffer until
@@ -116,10 +140,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let wanted = state.settings.livePreviewEnabled
             && (dictationState.isRecording || dictationState.isTranscribing || isInjecting)
         if wanted {
-            // Let SwiftUI lay out the new words before measuring.
-            DispatchQueue.main.async { previewPanel.showAbovePill() }
+            previewPanel.showAbovePill()
         } else {
-            previewPanel.orderOut(nil)
+            previewPanel.fadeOut()
         }
     }
 
@@ -141,10 +164,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 hudPanel.showBottomCenter()
             }
             let work = DispatchWorkItem { [weak hudPanel] in
-                hudPanel?.orderOut(nil)
+                hudPanel?.fadeOut()
             }
             hudHideWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + (hasMessage ? 1.4 : 0.15), execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + (hasMessage ? 1.4 : 0.05), execute: work)
         } else {
             hudPanel.showBottomCenter()
         }

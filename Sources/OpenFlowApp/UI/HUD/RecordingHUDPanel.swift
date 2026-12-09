@@ -37,7 +37,6 @@ final class RecordingHUDPanel: NSPanel {
             x: frame.midX - self.frame.width / 2,
             y: frame.minY + 84
         )
-        setFrameOrigin(origin)
-        orderFrontRegardless()
+        fadeIn(at: origin)
     }
 }

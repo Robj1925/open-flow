@@ -24,18 +24,22 @@ private final class CountingEngine: TranscriptionEngine, @unchecked Sendable {
 @Suite struct LiveTranscriberTests {
     private let rate = Int(AudioCaptureEngine.targetSampleRate)
 
+    /// Audio loud enough to count as speech.
+    private func speech(_ count: Int) -> [Float] { Array(repeating: 0.05, count: count) }
+
     @MainActor @Test func emitsGrowingPartialsAsAudioArrives() async throws {
         let engine = CountingEngine()
         let live = LiveTranscriber()
         live.interval = 0.02
+        live.requireConfirmedStart = false
         let buffer = Buffer()
         var partials: [String] = []
         live.onPartial = { partials.append($0) }
         live.start(hints: TranscriptionHints(), engine: { engine }, samples: { buffer.samples })
 
-        buffer.samples = Array(repeating: 0, count: rate)          // 1 s → 2 words
+        buffer.samples = speech(rate)          // 1 s → 2 words
         try await Task.sleep(nanoseconds: 120_000_000)
-        buffer.samples = Array(repeating: 0, count: rate * 2)      // 2 s → 4 words
+        buffer.samples = speech(rate * 2)      // 2 s → 4 words
         try await Task.sleep(nanoseconds: 120_000_000)
         live.stop()
 
@@ -50,7 +54,7 @@ private final class CountingEngine: TranscriptionEngine, @unchecked Sendable {
         let live = LiveTranscriber()
         live.interval = 0.02
         let buffer = Buffer()
-        buffer.samples = Array(repeating: 0, count: rate / 4)      // 0.25 s: below the floor
+        buffer.samples = speech(rate / 4)      // 0.25 s: below the floor
         live.start(hints: TranscriptionHints(), engine: { engine }, samples: { buffer.samples })
         try await Task.sleep(nanoseconds: 100_000_000)
         live.stop()
@@ -63,7 +67,7 @@ private final class CountingEngine: TranscriptionEngine, @unchecked Sendable {
         let live = LiveTranscriber()
         live.interval = 0.02
         let buffer = Buffer()
-        buffer.samples = Array(repeating: 0, count: rate)
+        buffer.samples = speech(rate)
         var partials: [String] = []
         live.onPartial = { partials.append($0) }
         live.start(hints: TranscriptionHints(), engine: { engine }, samples: { buffer.samples })
@@ -79,7 +83,7 @@ private final class CountingEngine: TranscriptionEngine, @unchecked Sendable {
         let live = LiveTranscriber()
         live.interval = 0.02
         let buffer = Buffer()
-        buffer.samples = Array(repeating: 0, count: rate)
+        buffer.samples = speech(rate)
         var ready = false
         live.start(hints: TranscriptionHints(), engine: { ready ? engine : nil }, samples: { buffer.samples })
         try await Task.sleep(nanoseconds: 80_000_000)
@@ -88,6 +92,53 @@ private final class CountingEngine: TranscriptionEngine, @unchecked Sendable {
         try await Task.sleep(nanoseconds: 80_000_000)
         live.stop()
         #expect(engine.calls.count == 1)
+    }
+}
+
+@Suite struct PreviewStartTests {
+    private let rate = Int(AudioCaptureEngine.targetSampleRate)
+
+    @MainActor @Test func noPassesOnRoomNoise() async throws {
+        let engine = CountingEngine()
+        let live = LiveTranscriber()
+        live.interval = 0.02
+        let buffer = Buffer()
+        buffer.samples = (0..<rate * 2).map { _ in Float.random(in: -0.0008...0.0008) }
+        live.start(hints: TranscriptionHints(), engine: { engine }, samples: { buffer.samples })
+        try await Task.sleep(nanoseconds: 150_000_000)
+        live.stop()
+        #expect(engine.calls.isEmpty)
+    }
+
+    @MainActor @Test func firstPassAloneShowsNothing() async throws {
+        let engine = CountingEngine()
+        let live = LiveTranscriber()
+        live.interval = 0.02
+        let buffer = Buffer()
+        var partials: [String] = []
+        live.onPartial = { partials.append($0) }
+        buffer.samples = Array(repeating: 0.05, count: rate)
+        live.start(hints: TranscriptionHints(), engine: { engine }, samples: { buffer.samples })
+        try await Task.sleep(nanoseconds: 120_000_000)
+        #expect(partials.allSatisfy { $0.isEmpty })
+        buffer.samples = Array(repeating: 0.05, count: rate * 2)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        live.stop()
+        #expect(partials.last?.hasPrefix("w1") == true)
+    }
+
+    @Test func onsetSkipsLeadingNoise() {
+        var samples = (0..<rate).map { _ in Float.random(in: -0.0008...0.0008) }
+        samples += Array(repeating: 0.01, count: rate / 2)
+        let onset = SpeechOnset.find(in: samples, sampleRate: Double(rate))
+        #expect(onset != nil)
+        #expect(abs((onset ?? 0) - rate) <= rate / 20)
+    }
+
+    @Test func onsetFoundWhenSpeechStartsAtOnce() {
+        // Quiet mic, talking from the first frame: no room noise to measure.
+        let samples = (0..<rate).map { i in Float(0.007) * (i % 160 < 80 ? 1 : -1) }
+        #expect(SpeechOnset.find(in: samples, sampleRate: Double(rate)) == 0)
     }
 }
 

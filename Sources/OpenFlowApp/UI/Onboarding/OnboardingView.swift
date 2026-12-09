@@ -207,7 +207,7 @@ struct OnboardingView: View {
                     .foregroundStyle(.tint)
                 Text("Try it")
                     .font(.title.bold())
-                Text("Click into the field below, then hold \(settings.hotkey.displayName), say something, and release.")
+                Text("Click into the field below, then hold \(settings.hotkeyDescription), say something, and release.")
                     .multilineTextAlignment(.center)
                     .foregroundStyle(.secondary)
                 TextEditor(text: $tryItText)

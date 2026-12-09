@@ -1,3 +1,4 @@
+import Foundation
 import OpenFlowCore
 import Testing
 
@@ -136,5 +137,47 @@ import Testing
         _ = a.ingest(words: words, timings: timings, windowDuration: 20.5)
         #expect(a.frozen.isEmpty)
         #expect(a.windowStart == 0)
+    }
+}
+
+@Suite struct EdgeWordGuardTests {
+    private func t(_ s: TimeInterval, _ e: TimeInterval) -> TimedWord { TimedWord(text: "w", start: s, end: e) }
+
+    @Test func dropsWordsTouchingTheWindowEnd() {
+        let words = ["the", "next", "us"]
+        let timings = [t(0.1, 0.3), t(0.4, 0.8), t(1.75, 1.95)]
+        let r = LiveTranscriptAssembler.droppingEdgeWords(words, timings: timings, windowDuration: 2.0, edgeGuard: 0.3)
+        #expect(r.words == ["the", "next"])
+        #expect(r.timings?.count == 2)
+    }
+
+    @Test func keepsEverythingAfterAPause() {
+        let words = ["the", "next"]
+        let timings = [t(0.1, 0.3), t(0.4, 0.8)]
+        let r = LiveTranscriptAssembler.droppingEdgeWords(words, timings: timings, windowDuration: 2.0, edgeGuard: 0.3)
+        #expect(r.words == words)
+    }
+
+    @Test func withoutTimingsNothingIsDropped() {
+        let r = LiveTranscriptAssembler.droppingEdgeWords(["a", "b"], timings: nil, windowDuration: 1, edgeGuard: 0.3)
+        #expect(r.words == ["a", "b"])
+    }
+}
+
+@Suite struct QuietMicGateTests {
+    @Test func quietSpeechPassesTheFilter() async {
+        let context = DictationContext(audioDuration: 4.6, peakRMS: 0.007, engineID: "parakeet")
+        let out = await HallucinationFilter().process("Let's go ahead and check it.", context: context)
+        #expect(out == "Let's go ahead and check it.")
+    }
+
+    @Test func silenceIsStillDropped() async {
+        let context = DictationContext(audioDuration: 2, peakRMS: 0.001, engineID: "parakeet")
+        #expect(await HallucinationFilter().process("Yeah.", context: context).isEmpty)
+    }
+
+    @Test func quietFillerArtifactIsDropped() async {
+        let context = DictationContext(audioDuration: 2, peakRMS: 0.006, engineID: "parakeet")
+        #expect(await HallucinationFilter().process("Yeah.", context: context).isEmpty)
     }
 }

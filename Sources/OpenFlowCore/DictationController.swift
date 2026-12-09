@@ -65,12 +65,35 @@ public final class DictationController: ObservableObject {
         wireCallbacks()
     }
 
+    private var spokenPunctuationActive: Bool {
+        settings.spokenPunctuationEnabled && settings.language == "en"
+    }
+
+    /// Runs the deterministic text rules of the final pipeline (spoken
+    /// punctuation, dictionary and snippets) on the preview, so it shows what
+    /// will be pasted. The tail stays tentative when the rules leave the
+    /// settled words as they were.
+    private func formattedPreview(_ transcript: LiveTranscript, replacer: DictionaryReplacer) -> LiveTranscript {
+        func format(_ words: [String]) -> [String] {
+            var w = spokenPunctuationActive ? SpokenPunctuation.apply(words) : words
+            w = replacer.apply(w.joined(separator: " ")).split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+            return w.filter { !$0.isEmpty }
+        }
+        let committed = format(transcript.committed)
+        let all = format(transcript.committed + transcript.tentative)
+        guard all.count >= committed.count, Array(all.prefix(committed.count)) == committed else {
+            return LiveTranscript(committed: all, tentative: [])
+        }
+        return LiveTranscript(committed: committed, tentative: Array(all.dropFirst(committed.count)))
+    }
+
     // MARK: - Startup
 
     /// Call once at app launch (after permissions exist).
     public func start() {
         audio.prepare()
         hotkeys.hotkey = settings.hotkey
+        hotkeys.middleMouseEnabled = settings.middleClickEnabled
         hotkeys.readAloudHotkey = settings.readAloudHotkey
         hotkeys.start()
         if settings.cleanupEnabled { cleaner.prewarm() }
@@ -83,6 +106,7 @@ public final class DictationController: ObservableObject {
     /// Re-reads settings that affect live components (hotkey, model).
     public func settingsChanged() {
         hotkeys.hotkey = settings.hotkey
+        hotkeys.middleMouseEnabled = settings.middleClickEnabled
         syncStreamingPreview()
         hotkeys.readAloudHotkey = settings.readAloudHotkey
         sounds.isEnabled = settings.soundsEnabled
@@ -174,6 +198,13 @@ public final class DictationController: ObservableObject {
     }
 
     /// The streaming engine applies only to English and only when it is ready.
+    /// The aligned preview needs Parakeet as the dictation model: it reads
+    /// the audio a few times a second, and the final transcript reuses those
+    /// reads. Whisper is too slow for that and keeps the older preview.
+    private var alignedPreviewAvailable: Bool {
+        settings.modelPresetID == ModelCatalog.parakeetV3.id
+    }
+
     private var streamingEngineForPreview: StreamingPreviewEngine? {
         guard settings.streamingPreviewEnabled, settings.language == "en",
               streamingPreviewState == .ready else { return nil }
@@ -237,7 +268,7 @@ public final class DictationController: ObservableObject {
             if duration < 0.35 {
                 if !toggleArmed {
                     toggleArmed = true
-                    statusMessage = "Listening — tap \(settings.hotkey.displayName) or Esc to stop"
+                    statusMessage = "Listening — tap \(settings.hotkeyDescription) or Esc to stop"
                 }
             } else {
                 finishRecording()
@@ -301,15 +332,29 @@ public final class DictationController: ObservableObject {
             let hints = TranscriptionHints(language: settings.language, vocabulary: dictionary.vocabularyPrompt())
             let audio = self.audio
             var firstPartial = true
+            let replacer = DictionaryReplacer(rules: dictionary.replacementRules())
             live.onUpdate = { [weak self] transcript in
                 guard let self, self.state.isRecording else { return }
                 if firstPartial, !transcript.isEmpty {
                     firstPartial = false
                     TimingLog.shared.note("first live preview text")
                 }
-                self.liveTranscript = transcript
+                self.liveTranscript = self.formattedPreview(transcript, replacer: replacer)
             }
-            if let streaming = streamingEngineForPreview {
+            if alignedPreviewAvailable {
+                let streaming = streamingEngineForPreview
+                TimingLog.shared.note("preview: aligned reads" + (streaming.map { " + streaming (Parakeet Unified \($0.tier.rawValue) ms)" } ?? ""))
+                live.startAligned(
+                    streaming: streaming,
+                    reader: { [weak self] in
+                        guard let self, self.modelState == .ready, let engine = self.engine,
+                              engine.id == "parakeet" else { return nil }
+                        return engine
+                    },
+                    hints: hints,
+                    samples: { audio.samplesSoFar() }
+                )
+            } else if let streaming = streamingEngineForPreview {
                 TimingLog.shared.note("preview: streaming (Parakeet Unified \(streaming.tier.rawValue) ms)")
                 live.startStreaming(
                     engine: streaming,
@@ -355,6 +400,7 @@ public final class DictationController: ObservableObject {
             let filter = HallucinationFilter()
             guard capture.peakRMS >= filter.minimumPeakRMS,
                   capture.duration >= filter.minimumDuration else {
+                TimingLog.shared.note("energy gate: dropped (peak \(String(format: "%.3f", capture.peakRMS)), needs \(filter.minimumPeakRMS))")
                 self.sounds.play(.cancel)
                 self.transition(to: .idle, status: "Heard nothing")
                 return
@@ -383,16 +429,32 @@ public final class DictationController: ObservableObject {
             language: settings.language,
             vocabulary: dictionary.vocabularyPrompt()
         )
-        let result: EngineResult
+        var result: EngineResult
         TimingLog.shared.note("transcribe start")
+        let previewText = liveTranscript.text
         do {
-            result = try await engine.transcribe(capture.samples, hints: hints)
+            if engine.id == "parakeet",
+               let aligned = try await live.finalAligned(samples: capture.samples, engine: engine, hints: hints) {
+                // Frozen preview words plus one read of the open part: the
+                // same reads the preview showed.
+                result = aligned
+                TimingLog.shared.note("final from aligned reads (open part from \(String(format: "%.1f", live.aligned.windowStart)) s, \(live.aligned.frozen.count) words frozen)")
+            } else {
+                result = try await engine.transcribe(capture.samples, hints: hints)
+            }
         } catch {
+            live.clearAligned()
             guard generation == thisGeneration else { return }
             transition(to: .idle, status: "Transcription failed: \(error.localizedDescription)")
             return
         }
+        live.clearAligned()
         TimingLog.shared.note("transcribe done: \(result.text.count) chars")
+        if result.text.isEmpty, !previewText.isEmpty, !HallucinationFilter.isOnlyFiller(previewText) {
+            // Never answer "Heard nothing" after the preview showed words.
+            TimingLog.shared.note("final pass was empty; pasting the preview text")
+            result.text = previewText
+        }
         guard generation == thisGeneration, state.isTranscribing else { return } // cancelled meanwhile
 
         let context = DictationContext(
@@ -404,6 +466,7 @@ public final class DictationController: ObservableObject {
         )
         let pipeline = TranscriptPipeline(stages: [
             HallucinationFilter(),
+            SpokenPunctuationStage(enabled: spokenPunctuationActive),
             LLMCleanerStage(
                 cleaner: cleaner,
                 enabled: settings.cleanupEnabled,
@@ -418,6 +481,7 @@ public final class DictationController: ObservableObject {
         TimingLog.shared.note("pipeline done")
 
         guard !text.isEmpty else {
+            TimingLog.shared.note("pipeline returned empty text (engine said \(result.text.count) chars)")
             sounds.play(.cancel)
             transition(to: .idle, status: "Heard nothing")
             return
@@ -452,6 +516,32 @@ public final class DictationController: ObservableObject {
                 engineID: engine.id
             )
         }
+    }
+
+    /// Plays a scripted dictation through the HUD (no audio, no model), so
+    /// the preview animation can be checked and recorded. Started only by
+    /// the `OPENFLOW_HUD_DEMO` environment variable.
+    public func runPreviewDemo() async {
+        let script = "So I was thinking we could move the launch to Thursday instead of Friday, because the design review is not done yet and I would rather ship something we are proud of. Let me know what you think and I will update the calendar for everyone on the team before the end of the day."
+        let words = (script + " " + script).split(separator: " ").map(String.init)
+        transition(to: .recording(mode: .hold, startedAt: Date()), status: nil)
+        micLive = true
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        for count in 1...words.count {
+            // The last three words are still being decided: dimmed.
+            let solid = max(0, count - 3)
+            var shown = Array(words.prefix(count))
+            // Now and then a dimmed word is first heard wrong, then fixed.
+            if count % 7 == 0, count >= 1 { shown[count - 1] = shown[count - 1].uppercased() }
+            liveTranscript = LiveTranscript(committed: Array(shown.prefix(solid)), tentative: Array(shown.dropFirst(solid)))
+            level = Float.random(in: 0.02...0.12)
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        liveTranscript = LiveTranscript(committed: words, tentative: [])
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        transition(to: .transcribing(generation: 0), status: nil)
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        transition(to: .idle, status: nil)
     }
 
     private func transition(to newState: DictationState, status: String?) {

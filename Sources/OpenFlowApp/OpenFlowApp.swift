@@ -111,7 +111,7 @@ private struct MenuContentView: View {
 
         Divider()
 
-        Text("Hold \(settings.hotkey.displayName) to dictate")
+        Text("Hold \(settings.hotkeyDescription) to dictate")
             .font(.caption)
 
         Divider()

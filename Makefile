@@ -9,8 +9,10 @@ APP_BUNDLE  := $(DIST_DIR)/$(APP_NAME).app
 build:
 	swift build
 
+# Newer Command Line Tools keep lib_TestingInterop.dylib outside the default rpath.
 test:
-	swift run openflow-tests
+	swift build --product openflow-tests
+	DYLD_LIBRARY_PATH=/Library/Developer/CommandLineTools/Library/Developer/usr/lib .build/debug/openflow-tests
 
 cli:
 	swift build --product openflow-cli

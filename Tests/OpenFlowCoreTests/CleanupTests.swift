@@ -91,3 +91,12 @@ private final class StubCleaner: TextCleaner, @unchecked Sendable {
         #expect(!LLMCleanerStage.needsCleanup("I like this design a lot."))
     }
 }
+
+@Suite struct FillerTests {
+    @Test func fillerWithPunctuationIsFiller() {
+        #expect(HallucinationFilter.isOnlyFiller("Uh,"))
+        #expect(HallucinationFilter.isOnlyFiller("Mm-hmm."))
+        #expect(!HallucinationFilter.isOnlyFiller("Uh, send it"))
+        #expect(!HallucinationFilter.isOnlyFiller(""))
+    }
+}

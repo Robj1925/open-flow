@@ -150,6 +150,15 @@ func writeWAV(_ clip: SpeechClip, to url: URL) throws {
 }
 
 let arguments = CommandLine.arguments.dropFirst()
+if let pad = ProcessInfo.processInfo.environment["OPENFLOW_TAIL_PAD"].flatMap(Double.init) {
+    FluidAudioEngine.trailingPadSeconds = pad
+}
+if ProcessInfo.processInfo.environment["OPENFLOW_RECOVERY"] == "0" {
+    FluidAudioEngine.recoveryEnabled = false
+}
+if ProcessInfo.processInfo.environment["OPENFLOW_PAD_NOISE"] == "0" {
+    FluidAudioEngine.padWithNoise = false
+}
 let command = arguments.first ?? "help"
 
 switch command {
@@ -246,6 +255,9 @@ case "live":
             let prefix = transcript.committed.count > 12 ? "… " : ""
             print(String(format: "  +%5.2fs  pass %2d  [%d stable] %@%@ | %@", elapsed, passes, transcript.committed.count, prefix, committed, transcript.tentative.joined(separator: " ")))
         }
+        if let seconds = ProcessInfo.processInfo.environment["OPENFLOW_EDGE_GUARD"].flatMap(Double.init) {
+            live.edgeGuard = seconds
+        }
         live.start(hints: TranscriptionHints(language: "en"), engine: { engine }, samples: {
             let elapsed = Date().timeIntervalSince(startedAt)
             let available = min(capture.samples.count, Int(elapsed * rate))
@@ -316,6 +328,9 @@ case "live-stream":
             }
         }
         // Evaluation hooks: per-update preview dump, and the correction pace.
+        if let seconds = ProcessInfo.processInfo.environment["OPENFLOW_STREAM_POLL"].flatMap(Double.init) {
+            live.streamingInterval = seconds
+        }
         if let seconds = ProcessInfo.processInfo.environment["OPENFLOW_CORRECTION_INTERVAL"].flatMap(Double.init) {
             live.correctionInterval = seconds
         }
@@ -430,6 +445,141 @@ case "clean":
     print(String(format: "time: %.2fs", Date().timeIntervalSince(started)))
     print("raw:     \(text)")
     print("cleaned: \(cleaned)")
+
+case "stress":
+    // Cuts dictation-like clips out of long recordings (each needs a
+    // <name>.ref.tsv reference with word timings) and runs the final model on
+    // each. Reports word error rate and empty results, and checks that two
+    // transcriptions at the same time on one engine match one at a time.
+    //   STRESS_N=clips per file  STRESS_SEED=n  STRESS_MAXWORDS=n  STRESS_CONCURRENT=1
+    //   STRESS_SHOW=n (print the n worst clips)
+    let paths = Array(arguments.dropFirst())
+    guard !paths.isEmpty else {
+        print("Usage: openflow-cli stress <audio> [audio...]")
+        exit(1)
+    }
+    let env = ProcessInfo.processInfo.environment
+    let perFile = env["STRESS_N"].flatMap(Int.init) ?? 60
+    let maxWords = env["STRESS_MAXWORDS"].flatMap(Int.init) ?? 30
+    var rng = SplitMix(seed: env["STRESS_SEED"].flatMap(UInt64.init) ?? 7)
+    let engine = try await prepare(ModelCatalog.parakeetV3)
+    let hints = TranscriptionHints(language: "en")
+    var clips: [EvalClip] = []
+    for path in paths {
+        guard let words = loadReference(for: path) else {
+            print("No reference for \(path); skipped")
+            continue
+        }
+        let capture = try loadAudioFile(path)
+        let name = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        clips += makeDictationClips(name: name, samples: capture.samples, words: words, count: perFile, maxWords: maxWords, noise: env["STRESS_NOISE"].flatMap(Float.init) ?? 0.001, rng: &rng)
+    }
+    print("\(clips.count) clips")
+    if let dir = env["STRESS_DUMP"] {
+        // Clips as WAV files plus a manifest, for other engines to score.
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        var manifest = ""
+        for (i, clip) in clips.enumerated() {
+            let file = String(format: "%@/clip%04d.wav", dir, i)
+            try writeWAV(SpeechClip(samples: clip.samples, sampleRate: AudioCaptureEngine.targetSampleRate), to: URL(fileURLWithPath: file))
+            manifest += "\(file)\t\(clip.name)\t\(clip.reference.joined(separator: " "))\n"
+        }
+        try manifest.write(toFile: dir + "/manifest.tsv", atomically: true, encoding: .utf8)
+    }
+    var serial: [String] = []
+    var empties = 0, errors = 0, refWords = 0
+    var scored: [(errors: Int, index: Int)] = []
+    let started = Date()
+    for (index, clip) in clips.enumerated() {
+        var input = clip.samples
+        if let gain = env["STRESS_GAIN"].flatMap(Float.init) { input = input.map { $0 * gain } }
+        if let head = env["STRESS_HEAD"].flatMap(Double.init) {
+            input = [Float](repeating: 0, count: Int(head * AudioCaptureEngine.targetSampleRate)) + input
+        }
+        let text = (try? await engine.transcribe(input, hints: hints).text) ?? "<error>"
+        serial.append(text)
+        let ref = normalizedWords(clip.reference)
+        let e = wordErrors(normalizedWords(text), ref)
+        errors += e
+        refWords += ref.count
+        scored.append((e, index))
+        if text.isEmpty, !ref.isEmpty { empties += 1 }
+    }
+    print(String(format: "serial: WER %.2f%% (%d errors / %d words), %d empty, %.1f s", 100 * Double(errors) / Double(max(refWords, 1)), errors, refWords, empties, Date().timeIntervalSince(started)))
+    for item in scored.sorted(by: { $0.errors > $1.errors }).prefix(env["STRESS_SHOW"].flatMap(Int.init) ?? 0) {
+        let clip = clips[item.index]
+        print("  \(item.errors) err  \(clip.name)\n     ref: \(clip.reference.joined(separator: " "))\n     hyp: \(serial[item.index])")
+    }
+    if env["STRESS_CONCURRENT"] != nil {
+        var differ = 0
+        var i = 0
+        while i + 1 < clips.count {
+            async let a = try? engine.transcribe(clips[i].samples, hints: hints).text
+            async let b = try? engine.transcribe(clips[i + 1].samples, hints: hints).text
+            let (ta, tb) = await (a ?? "<error>", b ?? "<error>")
+            for (k, t) in [(i, ta), (i + 1, tb)] where t != serial[k] {
+                differ += 1
+                print("DIFF   \(clips[k].name)\n   serial: \(serial[k])\n   overlap: \(t)")
+            }
+            i += 2
+        }
+        print("concurrent: \(differ) of \(clips.count) differ from serial")
+    }
+
+case "noise":
+    // Noise only: the engine must return no text. Reports what would pass
+    // the app's energy gate and what text came back.
+    let engine = try await prepare(ModelCatalog.parakeetV3)
+    var rng = SplitMix(seed: 7)
+    // Like the capture engine: the loudest RMS of ~64 ms buffers.
+    func peakRMS(_ x: [Float]) -> Float {
+        var peak: Float = 0
+        var i = 0
+        while i < x.count {
+            let frame = x[i..<min(x.count, i + 1024)]
+            peak = max(peak, (frame.reduce(0) { $0 + $1 * $1 } / Float(frame.count)).squareRoot())
+            i += 1024
+        }
+        return peak
+    }
+    let rate = AudioCaptureEngine.targetSampleRate
+    var total = 0, passGate = 0, texts = 0
+    for kind in ["white", "hum", "clicks", "breath"] {
+        for level in [Float(0.001), 0.003, 0.01, 0.03] {
+            for seconds in [0.5, 1.0, 2.0, 4.0, 8.0] {
+                for _ in 0..<3 {
+                    let n = Int(seconds * rate)
+                    var x = [Float](repeating: 0, count: n)
+                    for i in 0..<n {
+                        let t = Double(i) / rate
+                        switch kind {
+                        case "hum": x[i] = level * Float(sin(2 * .pi * 60 * t) + 0.5 * sin(2 * .pi * 120 * t)) + level * 0.2 * rng.gaussian()
+                        case "clicks": x[i] = level * 0.1 * rng.gaussian() + (rng.unit() < 0.0004 ? level * 8 * rng.gaussian() : 0)
+                        case "breath":
+                            // Slow swells of filtered noise.
+                            let env = Float(0.5 + 0.5 * sin(2 * .pi * 0.4 * t))
+                            x[i] = level * env * rng.gaussian()
+                            if i > 0 { x[i] = 0.7 * x[i - 1] + 0.3 * x[i] }
+                        default: x[i] = level * rng.gaussian()
+                        }
+                    }
+                    total += 1
+                    let gate = peakRMS(x) >= HallucinationFilter().minimumPeakRMS
+                    if gate { passGate += 1 }
+                    let text = try await engine.transcribe(x, hints: TranscriptionHints()).text
+                    if !text.isEmpty {
+                        texts += 1
+                        print("TEXT \(kind) level \(level) \(seconds) s gate \(gate ? "pass" : "drop"): \(text)")
+                    }
+                }
+            }
+        }
+    }
+    print("noise: \(total) clips, \(passGate) pass the energy gate, \(texts) gave text")
+
+case "replay":
+    // Real-time preview + final scoring on dictation-like clips; see Replay.swift.
+    try await runReplay(paths: Array(arguments.dropFirst()))
 
 default:
     print("""

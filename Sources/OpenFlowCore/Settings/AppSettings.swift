@@ -11,6 +11,8 @@ public final class AppSettings: ObservableObject {
     private enum Key {
         static let modelPreset = "modelPreset"
         static let hotkey = "hotkey"
+        static let middleClickEnabled = "middleClickEnabled"
+        static let spokenPunctuationEnabled = "spokenPunctuationEnabled"
         static let activationMode = "activationMode"
         static let language = "language"
         static let soundsEnabled = "soundsEnabled"
@@ -48,6 +50,21 @@ public final class AppSettings: ObservableObject {
         rawValue: UserDefaults.standard.string(forKey: Key.hotkey) ?? ""
     ) ?? .fn {
         didSet { defaults.set(hotkey.rawValue, forKey: Key.hotkey) }
+    }
+
+    /// Turn dictated "comma", "period", "slash" and so on into marks (English).
+    @Published public var spokenPunctuationEnabled: Bool = UserDefaults.standard.object(forKey: Key.spokenPunctuationEnabled) as? Bool ?? true {
+        didSet { defaults.set(spokenPunctuationEnabled, forKey: Key.spokenPunctuationEnabled) }
+    }
+
+    /// Also dictate with the middle mouse button (scroll wheel click).
+    @Published public var middleClickEnabled: Bool = UserDefaults.standard.bool(forKey: Key.middleClickEnabled) {
+        didSet { defaults.set(middleClickEnabled, forKey: Key.middleClickEnabled) }
+    }
+
+    /// Name of the dictation trigger(s) for UI text: "fn (Globe)" or "fn (Globe) or middle click".
+    public var hotkeyDescription: String {
+        middleClickEnabled ? "\(hotkey.displayName) or middle click" : hotkey.displayName
     }
 
     @Published public var activationMode: ActivationMode = ActivationMode(
@@ -93,8 +110,11 @@ public final class AppSettings: ObservableObject {
 
     /// Drive the live preview with the Parakeet Unified streaming model
     /// (English only, separate download) instead of re-running the dictation
-    /// model on the audio so far.
-    @Published public var streamingPreviewEnabled: Bool = UserDefaults.standard.bool(forKey: Key.streamingPreviewEnabled) {
+    /// model on the audio so far. On by default: re-running Parakeet v3 on
+    /// short windows is unreliable (empty or stray words), while the streaming
+    /// model is built for live audio. Until the download finishes, the preview
+    /// uses the re-running path.
+    @Published public var streamingPreviewEnabled: Bool = UserDefaults.standard.object(forKey: Key.streamingPreviewEnabled) as? Bool ?? true {
         didSet { defaults.set(streamingPreviewEnabled, forKey: Key.streamingPreviewEnabled) }
     }
 

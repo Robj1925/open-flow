@@ -69,3 +69,23 @@ import Testing
         #expect(correction.transcript(for: "Google deep mind just so", settled: true).committed == ["Google", "DeepMind", "just.", "so"])
     }
 }
+
+@Suite struct PhraseJoinTests {
+    @Test func dropsPhraseEndPeriods() {
+        #expect(StreamingCorrection.joined(["go", "ahead", "and", "check."], ["Kimmy", "code."]) == ["go", "ahead", "and", "check", "kimmy", "code."])
+    }
+
+    @Test func keepsPronounIAndQuestionMarks() {
+        #expect(StreamingCorrection.joined(["So."], ["I'm", "here."]) == ["So", "I'm", "here."])
+        #expect(StreamingCorrection.joined(["Really?"], ["Yes."]) == ["Really?", "Yes."])
+        #expect(StreamingCorrection.joined(["use."], ["OpenAI", "now."]) == ["use", "OpenAI", "now."])
+    }
+}
+
+@Suite struct CorrectionPlausibilityTests {
+    @Test func refusesEmptyOrStrayReadings() {
+        #expect(!StreamingCorrection.isPlausible([], replacing: ["current", "session"]))
+        #expect(!StreamingCorrection.isPlausible(["Yeah."], replacing: ["current", "session"]))
+        #expect(StreamingCorrection.isPlausible(["Current", "session."], replacing: ["cur", "rent", "session"]))
+    }
+}
