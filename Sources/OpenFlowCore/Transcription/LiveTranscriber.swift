@@ -655,6 +655,7 @@ public final class LiveTranscriber {
         aligned = AlignedPreview()
         if let lag = Self.environmentLag { aligned.lag = lag }
         if let flag = ProcessInfo.processInfo.environment["OPENFLOW_FULL_AFTER_CUTS"] { fullReadAfterCuts = flag == "1" }
+        if let seam = ProcessInfo.processInfo.environment["OPENFLOW_SEAM"].flatMap(Double.init) { aligned.seamTolerance = seam }
         if let context = ProcessInfo.processInfo.environment["OPENFLOW_LEFT_CONTEXT"].flatMap(Double.init) {
             aligned.leftContext = context
         }

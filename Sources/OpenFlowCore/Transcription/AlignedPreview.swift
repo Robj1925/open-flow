@@ -31,6 +31,8 @@ public struct AlignedPreview: Sendable {
     /// sentence before them, and long dictations lost accuracy (8.9 to 11.8 %
     /// errors against 7.0 % with 2 s, on 20 replayed dictations).
     public var leftContext: TimeInterval = 2
+    /// See `transcript(stream:)`.
+    public var seamTolerance: TimeInterval = 0.25
     /// Where the audio of a read starts: some context before the open part.
     public var readStart: TimeInterval {
         frozen.isEmpty ? windowStart : max(0, windowStart - leftContext)
@@ -141,6 +143,25 @@ public struct AlignedPreview: Sendable {
         }
     }
 
+    /// Letters and digits only, with small number words as digits.
+    static func wordKey(_ word: String) -> String {
+        let key = LiveTranscriptAssembler.key(word)
+        return numberWords[key] ?? key
+    }
+
+    private static let numberWords: [String: String] = {
+        let names = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+                     "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+                     "eighteen", "nineteen", "twenty"]
+        var map: [String: String] = [:]
+        for (value, name) in names.enumerated() { map[name] = String(value) }
+        for (name, value) in [("thirty", 30), ("forty", 40), ("fifty", 50), ("sixty", 60),
+                              ("seventy", 70), ("eighty", 80), ("ninety", 90), ("hundred", 100)] {
+            map[name] = String(value)
+        }
+        return map
+    }()
+
     /// Words of a new read with the text the user already sees: where a
     /// shown solid word is the same word at the same place, its spelling
     /// and punctuation stay as shown. A later read often adds or drops a
@@ -175,12 +196,15 @@ public struct AlignedPreview: Sendable {
         let boundary = solid.last.map { $0.end } ?? windowStart
         // A streamed word belongs after the settled words when most of it is
         // later than the last settled word.
-        var tail = stream.filter { ($0.start + $0.end) / 2 > boundary }
+        // The two models time a word a little differently; a streamed word
+        // that ends close to the last solid word is that same word, often
+        // spelt another way ("ten" and "10"), and is not shown twice.
+        var tail = stream.filter { $0.end > boundary + seamTolerance && ($0.start + $0.end) / 2 > boundary }
         // Streamed times run a little late, so the stream's copy of the last
         // settled words can land after them ("at at night").
         for k in stride(from: min(3, tail.count, solid.count), through: 1, by: -1) {
-            let a = tail.prefix(k).map { LiveTranscriptAssembler.key($0.text) }
-            let b = solid.suffix(k).map { LiveTranscriptAssembler.key($0.text) }
+            let a = tail.prefix(k).map { Self.wordKey($0.text) }
+            let b = solid.suffix(k).map { Self.wordKey($0.text) }
             if a == b {
                 tail.removeFirst(k)
                 break

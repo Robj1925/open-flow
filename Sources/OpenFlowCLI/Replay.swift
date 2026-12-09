@@ -237,7 +237,13 @@ func runReplay(paths: [String]) async throws {
             for k in 0..<covered where shownAt[k] == nil { shownAt[k] = entry.t }
             // A rewrite changes a word that was not the newest one.
             let common = zip(previous, words).prefix { $0 == $1 }.count
-            if previous.count >= 2, common < previous.count - 1 { stats.rewrites += 1 }
+            if previous.count >= 2, common < previous.count - 1 {
+                stats.rewrites += 1
+                if env["REPLAY_SHOW_REWRITES"] != nil {
+                    let from = max(0, common - 3)
+                    print(String(format: "   %5.2f s  ", entry.t) + "…\(previous[from...].joined(separator: " "))  →  …\(words[min(from, words.count)...].joined(separator: " "))")
+                }
+            }
             previous = words
         }
         // Spelling or punctuation changes of solid words (case and commas

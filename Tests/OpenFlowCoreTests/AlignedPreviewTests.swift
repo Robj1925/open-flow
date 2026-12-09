@@ -216,3 +216,24 @@ private func timed2(_ items: [(String, Double, Double)]) -> [TimedWord] {
         #expect(!LiveTranscriber.hasUnheardSpeech(audio, words: heard.sorted { $0.start < $1.start }, rate: rate))
     }
 }
+
+@Suite struct AlignedPreviewSeamToleranceTests {
+    @Test func aStreamedCopyWithOtherSpellingIsNotShown() {
+        var preview = AlignedPreview()
+        preview.ingest(words: timed2([("roughly", 0.5, 0.9), ("ten", 1.0, 1.3)]), start: 0, duration: 2.2)
+        // The stream heard the same word as "10", timed a little later.
+        let shown = preview.transcript(stream: timed2([("roughly", 0.55, 0.95), ("10", 1.15, 1.45), ("times", 1.6, 1.9)]))
+        #expect(shown.committed == ["roughly", "ten"])
+        #expect(shown.tentative == ["times"])
+    }
+}
+
+@Suite struct AlignedPreviewDigitSeamTests {
+    @Test func aDigitCopyAtTheSeamIsNotShown() {
+        var preview = AlignedPreview()
+        preview.ingest(words: timed2([("roughly", 0.5, 0.9), ("ten", 1.0, 1.3)]), start: 0, duration: 2.2)
+        // The stream's "10" is timed well after the read's "ten".
+        let shown = preview.transcript(stream: timed2([("10", 1.4, 1.7), ("times", 1.8, 2.1)]))
+        #expect(shown.tentative == ["times"])
+    }
+}
