@@ -654,6 +654,10 @@ public final class LiveTranscriber {
         let rate = AudioCaptureEngine.targetSampleRate
         aligned = AlignedPreview()
         if let lag = Self.environmentLag { aligned.lag = lag }
+        if let flag = ProcessInfo.processInfo.environment["OPENFLOW_FULL_AFTER_CUTS"] { fullReadAfterCuts = flag == "1" }
+        if let context = ProcessInfo.processInfo.environment["OPENFLOW_LEFT_CONTEXT"].flatMap(Double.init) {
+            aligned.leftContext = context
+        }
         aligned.confirmWithTwoReads = confirmWithTwoReads
         if let flag = ProcessInfo.processInfo.environment["OPENFLOW_CONFIRM"] { aligned.confirmWithTwoReads = flag == "1" }
         if let flag = ProcessInfo.processInfo.environment["OPENFLOW_KEEP_TEXT"] { aligned.keepShownText = flag == "1" }
@@ -729,7 +733,7 @@ public final class LiveTranscriber {
                     }
                     heardSpeech = true
                 }
-                let start = self.aligned.windowStart
+                let start = self.aligned.readStart
                 let from = min(Int(start * rate), audio.count)
                 // A read needs some audio, and new audio since the last one.
                 guard audio.count - from >= Int(0.5 * rate), audio.count - lastReadEnd >= Int(0.08 * rate),
@@ -771,7 +775,7 @@ public final class LiveTranscriber {
         guard alignedActive else { return nil }
         let snapshot = aligned
         let rate = AudioCaptureEngine.targetSampleRate
-        let from = min(Int(snapshot.windowStart * rate), samples.count)
+        let from = min(Int(snapshot.readStart * rate), samples.count)
         let started = Date()
         var open = try await engine.transcribe(Array(samples[from...]), hints: hints)
         var openWords = open.words ?? open.text.split(whereSeparator: \.isWhitespace).map {
@@ -782,15 +786,64 @@ public final class LiveTranscriber {
             // preview showed.
             TimingLog.shared.note("final read of the open part was empty; using the last preview read")
             openWords = snapshot.latest.map {
-                TimedWord(text: $0.text, start: $0.start - snapshot.windowStart, end: $0.end - snapshot.windowStart)
+                TimedWord(text: $0.text, start: $0.start - snapshot.readStart, end: $0.end - snapshot.readStart)
             }
         }
         let words = snapshot.finalWords(open: openWords)
         open.text = words.map(\.text).joined(separator: " ")
         open.words = words
+        if !snapshot.frozen.isEmpty, fullReadAfterCuts, Self.hasUnheardSpeech(samples, words: words, rate: rate) {
+            // A piece read apart can miss a phrase that one read of the whole
+            // recording hears. The pieces stay (they match the preview and,
+            // with context, are as accurate) unless the full read clearly
+            // heard more words.
+            let full = try await engine.transcribe(samples, hints: hints)
+            let fullCount = full.text.split(whereSeparator: \.isWhitespace).count
+            if fullCount > words.count + Self.fullReadSlack {
+                TimingLog.shared.note("final: full read (\(fullCount) words; pieces gave only \(words.count))")
+                var result = full
+                result.processingTime = Date().timeIntervalSince(started)
+                return result
+            }
+            TimingLog.shared.note("final: pieces (\(words.count) words; full read gave \(fullCount))")
+        }
         open.processingTime = Date().timeIntervalSince(started)
         return open
     }
+
+    /// True when the words leave a gap of 0.8 s or more that holds speech:
+    /// the sign that a piece read apart dropped a phrase.
+    nonisolated public static func hasUnheardSpeech(_ audio: [Float], words: [TimedWord], rate: Double) -> Bool {
+        let floor = FluidAudioEngine.noiseFloor(audio)
+        let speech = max(floor * 6, 0.008)
+        let frame = Int(0.03 * rate)
+        var edges: [(TimeInterval, TimeInterval)] = []
+        var previousEnd: TimeInterval = 0
+        for word in words {
+            edges.append((previousEnd, word.start))
+            previousEnd = word.end
+        }
+        edges.append((previousEnd, Double(audio.count) / rate))
+        for (from, to) in edges where to - from >= 0.8 {
+            // Leave 0.15 s at each side: word times are approximate.
+            var i = Int((from + 0.15) * rate)
+            let end = min(audio.count, Int((to - 0.15) * rate))
+            var voiced = 0
+            while i + frame <= end {
+                var sum: Float = 0
+                for j in i..<(i + frame) { sum += audio[j] * audio[j] }
+                if (sum / Float(frame)).squareRoot() > speech { voiced += 1 }
+                i += frame
+            }
+            if Double(voiced * frame) / rate >= 0.4 { return true }
+        }
+        return false
+    }
+
+    /// After cuts, also read the whole recording at release (see `finalAligned`).
+    public var fullReadAfterCuts = true
+    /// How many more words the full read needs to replace the pieces.
+    static let fullReadSlack = 3
 
     /// The quietest 20 ms of `audio` between two times, and whether it is
     /// quiet enough to cut at: close to the room noise, not inside speech.

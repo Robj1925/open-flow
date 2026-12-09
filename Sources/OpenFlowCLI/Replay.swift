@@ -179,7 +179,20 @@ func runReplay(paths: [String]) async throws {
         }
         if env["REPLAY_ALSO_FULL"] != nil, mode.hasPrefix("aligned") {
             let full = (try? await batch.transcribe(samples, hints: hints).text) ?? ""
-            stats.fullErrors += wordErrors(normalizedWords(full), reference)
+            let fullErrors = wordErrors(normalizedWords(full), reference)
+            stats.fullErrors += fullErrors
+            let alignedErrors = wordErrors(normalizedWords(final), reference)
+            if alignedErrors != fullErrors, env["REPLAY_SHOW_FULL_DIFF"] != nil {
+                // Words where the aligned final and one full read differ.
+                let a = normalizedWords(final), b = normalizedWords(full)
+                var i = 0
+                while i < min(a.count, b.count), a[i] == b[i] { i += 1 }
+                var j = 0
+                while j < min(a.count, b.count) - i, a[a.count - 1 - j] == b[b.count - 1 - j] { j += 1 }
+                print("-- \(clip.name): aligned \(alignedErrors) errors, full read \(fullErrors)")
+                print("   aligned: …\(a[max(0, i - 4)..<(a.count - j)].joined(separator: " "))…")
+                print("   full:    …\(b[max(0, i - 4)..<(b.count - j)].joined(separator: " "))…")
+            }
         }
         let releaseToText = Date().timeIntervalSince(released)
 

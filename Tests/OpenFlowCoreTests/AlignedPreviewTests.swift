@@ -36,6 +36,7 @@ private func timed(_ items: [(String, Double, Double)]) -> [TimedWord] {
 
     @Test func aPauseFreezesTheWordsBeforeIt() {
         var preview = AlignedPreview()
+        preview.leftContext = 0
         preview.keepSeconds = 3
         // Pause between 2.0 and 2.6 s; the audio runs to 7 s.
         preview.ingest(words: timed([
@@ -53,6 +54,7 @@ private func timed(_ items: [(String, Double, Double)]) -> [TimedWord] {
 
     @Test func aFreshReadKeepsTheCaseHeardBeforeTheCut() {
         var preview = AlignedPreview()
+        preview.leftContext = 0
         preview.keepSeconds = 3
         preview.ingest(words: timed([
             ("so", 0.5, 0.8), ("then", 0.9, 1.3), ("we", 1.8, 2.0), ("left", 2.1, 2.5), ("early", 2.8, 3.2),
@@ -81,6 +83,7 @@ private func timed(_ items: [(String, Double, Double)]) -> [TimedWord] {
 
     @Test func finalWordsAreTheFrozenWordsAndTheLastRead() {
         var preview = AlignedPreview()
+        preview.leftContext = 0
         preview.keepSeconds = 3
         preview.ingest(words: timed([
             ("Hi", 0.3, 0.6), ("all.", 0.7, 1.0), ("Next", 2.0, 2.4), ("bit", 2.5, 2.8), ("more", 3.1, 3.5),
@@ -179,5 +182,37 @@ private func timed2(_ items: [(String, Double, Double)]) -> [TimedWord] {
         preview.ingest(words: third, start: 0, duration: 2.8)
         preview.ingest(words: third, start: 0, duration: 2.9)
         #expect(preview.transcript(stream: []).committed == ["So", "Friday,", "because", "we"])
+    }
+}
+
+@Suite struct AlignedPreviewContextTests {
+    @Test func readsAfterACutGetContextAndDropItsWords() {
+        var preview = AlignedPreview()
+        preview.keepSeconds = 3
+        preview.leftContext = 1.0
+        preview.ingest(words: timed2([
+            ("One", 0.5, 1.0), ("two.", 1.2, 2.0), ("Three", 2.6, 3.0), ("four", 3.2, 3.6), ("five", 3.8, 4.3),
+        ]), start: 0, duration: 7.0)
+        #expect(preview.frozen.map(\.text) == ["One", "two."])
+        #expect(abs(preview.windowStart - 2.3) < 0.001)
+        #expect(abs(preview.readStart - 1.3) < 0.001)
+        // The next read starts 1 s before the cut and hears "two." again.
+        preview.ingest(words: timed2([("two.", 0.0, 0.7), ("Three", 1.3, 1.7), ("four", 1.9, 2.3), ("five", 2.5, 3.0)]), start: 1.3, duration: 6.0)
+        #expect(preview.transcript(stream: []).committed == ["One", "two.", "Three", "four", "five"])
+        let final = preview.finalWords(open: timed2([("two.", 0.0, 0.7), ("Three", 1.3, 1.7), ("four", 1.9, 2.3), ("five.", 2.5, 3.0)]))
+        #expect(final.map(\.text) == ["One", "two.", "Three", "four", "five."])
+    }
+}
+
+@Suite @MainActor struct UnheardSpeechTests {
+    @Test func aSpeechGapWithoutWordsIsFound() {
+        let rate = 16_000.0
+        var audio = [Float](repeating: 0.001, count: Int(4 * rate))
+        // Speech-level tone from 1.5 to 2.5 s.
+        for i in Int(1.5 * rate)..<Int(2.5 * rate) { audio[i] = (i / 40) % 2 == 0 ? 0.1 : -0.1 }
+        let none = [TimedWord(text: "a", start: 0.2, end: 0.5), TimedWord(text: "b", start: 3.5, end: 3.8)]
+        #expect(LiveTranscriber.hasUnheardSpeech(audio, words: none, rate: rate))
+        let heard = none + [TimedWord(text: "c", start: 1.5, end: 2.5)]
+        #expect(!LiveTranscriber.hasUnheardSpeech(audio, words: heard.sorted { $0.start < $1.start }, rate: rate))
     }
 }
